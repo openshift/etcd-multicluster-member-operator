@@ -244,6 +244,10 @@ func memberPod(m *quorumv1alpha1.QuorumMember) *corev1.Pod {
 	hostPathType := corev1.HostPathDirectoryOrCreate
 
 	addr := m.Spec.AdvertisedAddress
+	clusterState := m.Spec.InitialClusterState
+	if clusterState == "" {
+		clusterState = "new" // pre-existing CRs predate the field (ADR-0019)
+	}
 	etcdArgs := []string{
 		fmt.Sprintf("--name=%s", m.Spec.MemberName),
 		fmt.Sprintf("--data-dir=%s", memberData),
@@ -252,7 +256,7 @@ func memberPod(m *quorumv1alpha1.QuorumMember) *corev1.Pod {
 		fmt.Sprintf("--listen-peer-urls=https://0.0.0.0:%d", peerPort),
 		fmt.Sprintf("--initial-advertise-peer-urls=https://%s:%d", addr, peerPort),
 		fmt.Sprintf("--initial-cluster=%s", strings.Join(peers, ",")),
-		"--initial-cluster-state=new",
+		fmt.Sprintf("--initial-cluster-state=%s", clusterState),
 		fmt.Sprintf("--initial-cluster-token=%s", m.Spec.InitialClusterToken),
 		// etcd client mTLS (ADR-0003)
 		fmt.Sprintf("--cert-file=%s/tls.crt", serverCert),
