@@ -1,0 +1,245 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: quorummembers.quorum.io
+spec:
+  group: quorum.io
+  names:
+    kind: QuorumMember
+    listKind: QuorumMemberList
+    plural: quorummembers
+    shortNames:
+    - qm
+    singular: quorummember
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.ready
+      name: Ready
+      type: string
+    - jsonPath: .status.podPhase
+      name: Phase
+      type: string
+    - jsonPath: .status.image
+      name: Image
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          QuorumMember is the Schema for the quorummembers API: one etcd member of
+          a cross-cluster quorum, reconciled on the member cluster it lands on.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines the desired state of QuorumMember
+            properties:
+              advertisedAddress:
+                description: advertisedAddress is the node IP the member serves on.
+                minLength: 1
+                type: string
+              clientPort:
+                description: |-
+                  clientPort is the etcd client port on the node (default 12379;
+                  kind control-plane nodes already bind 2379 for their own etcd —
+                  ADR-0013).
+                maximum: 65535
+                minimum: 1024
+                type: integer
+              dataDir:
+                description: |-
+                  dataDir is the host path backing the member's data (hostPath volume;
+                  dev-harness scope only, ADR-0016).
+                type: string
+              image:
+                description: image is the operand image reference (registry-local
+                  in the harness).
+                minLength: 1
+                type: string
+              initialCluster:
+                description: |-
+                  initialCluster is the full static member list, identical on every
+                  member of the quorum (ADR-0017 static bootstrap). etcd ignores the
+                  --initial-* flags when a data dir exists, so restarts are safe.
+                items:
+                  description: MemberPeer is one entry of the static etcd initial
+                    cluster.
+                  properties:
+                    name:
+                      description: name is the etcd member name.
+                      minLength: 1
+                      type: string
+                    peerURL:
+                      description: |-
+                        peerURL is the member's advertised peer URL
+                        (https://<nodeIP>:<peerPort>, ADR-0013).
+                      minLength: 1
+                      type: string
+                  required:
+                  - name
+                  - peerURL
+                  type: object
+                minItems: 1
+                type: array
+              initialClusterToken:
+                description: initialClusterToken is the etcd bootstrap token (the
+                  quorum name).
+                minLength: 1
+                type: string
+              memberName:
+                description: memberName is the etcd member name (--name); also the
+                  pod name.
+                minLength: 1
+                type: string
+              nodeName:
+                description: |-
+                  nodeName is the node the member pod is pinned to (its IP is the
+                  advertised address; ADR-0016 hostNetwork placement).
+                minLength: 1
+                type: string
+              peerPort:
+                description: peerPort is the etcd peer port on the node (default 12380).
+                maximum: 65535
+                minimum: 1024
+                type: integer
+              quorumName:
+                description: quorumName is the name of the owning quorum; used for
+                  labeling.
+                minLength: 1
+                type: string
+              tls:
+                description: |-
+                  tls references the Secrets holding the member's PKI material
+                  (ADR-0015): ca.crt in caSecretName, tls.crt/tls.key in
+                  certSecretName — the same certificate serves client and peer
+                  listeners and the peer client-auth role.
+                properties:
+                  caSecretName:
+                    description: caSecretName holds ca.crt (the quorum CA).
+                    minLength: 1
+                    type: string
+                  certSecretName:
+                    description: certSecretName holds tls.crt/tls.key (the member
+                      serving cert).
+                    minLength: 1
+                    type: string
+                required:
+                - caSecretName
+                - certSecretName
+                type: object
+            required:
+            - advertisedAddress
+            - image
+            - initialCluster
+            - initialClusterToken
+            - memberName
+            - nodeName
+            - quorumName
+            - tls
+            type: object
+          status:
+            description: status defines the observed state of QuorumMember
+            properties:
+              conditions:
+                description: conditions represent the current state of the QuorumMember
+                  resource.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              image:
+                description: image is the image the member pod currently runs.
+                type: string
+              podName:
+                description: podName is the member pod's name.
+                type: string
+              podPhase:
+                description: podPhase is the member pod's phase.
+                type: string
+              ready:
+                description: ready is true when the member pod reports ready.
+                type: boolean
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

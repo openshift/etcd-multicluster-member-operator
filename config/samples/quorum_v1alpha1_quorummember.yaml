@@ -1,0 +1,21 @@
+# Single-member M2 gate sample (ADR-0016/0017): a self-only static
+# bootstrap. Real quorums are projected by the control operator with the
+# full three-member initialCluster and cert-manager-issued secrets.
+apiVersion: quorum.io/v1alpha1
+kind: QuorumMember
+metadata:
+  name: quorum1-dp1
+  namespace: quorum1
+spec:
+  quorumName: quorum1
+  memberName: quorum1-dp1
+  image: kind-registry:5000/etcd-member:v3.5.35
+  nodeName: dp1-control-plane
+  advertisedAddress: 10.89.0.3   # dp1 node IP on the kind network
+  initialClusterToken: quorum1
+  initialCluster:
+    - name: quorum1-dp1
+      peerURL: https://10.89.0.3:12380
+  tls:
+    caSecretName: quorum1-ca
+    certSecretName: quorum1-dp1-tls
