@@ -11,12 +11,12 @@ metadata:
   labels:
     app.kubernetes.io/name: operator
     app.kubernetes.io/managed-by: kustomize
-  name: quorummember-viewer-role
+  name: member-viewer-role
 rules:
 - apiGroups:
   - etcd-multicluster.managed.openshift.io
   resources:
-  - quorummembers
+  - members
   verbs:
   - get
   - list
@@ -24,6 +24,6 @@ rules:
 - apiGroups:
   - etcd-multicluster.managed.openshift.io
   resources:
-  - quorummembers/status
+  - members/status
   verbs:
   - get

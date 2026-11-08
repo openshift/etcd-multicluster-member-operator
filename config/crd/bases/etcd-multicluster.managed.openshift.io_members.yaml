@@ -4,16 +4,16 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.22.0
-  name: quorummembers.etcd-multicluster.managed.openshift.io
+  name: members.etcd-multicluster.managed.openshift.io
 spec:
   group: etcd-multicluster.managed.openshift.io
   names:
-    kind: QuorumMember
-    listKind: QuorumMemberList
-    plural: quorummembers
+    kind: Member
+    listKind: MemberList
+    plural: members
     shortNames:
-    - qm
-    singular: quorummember
+    - em
+    singular: member
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
@@ -33,7 +33,7 @@ spec:
     schema:
       openAPIV3Schema:
         description: |-
-          QuorumMember is the Schema for the quorummembers API: one etcd member of
+          Member is the Schema for the members API: one etcd member of
           a cross-cluster quorum, reconciled on the member cluster it lands on.
         properties:
           apiVersion:
@@ -54,7 +54,7 @@ spec:
           metadata:
             type: object
           spec:
-            description: spec defines the desired state of QuorumMember
+            description: spec defines the desired state of Member
             properties:
               advertisedAddress:
                 description: |-
@@ -227,7 +227,7 @@ spec:
             - tls
             type: object
           status:
-            description: status defines the observed state of QuorumMember
+            description: status defines the observed state of Member
             minProperties: 1
             properties:
               conditions:

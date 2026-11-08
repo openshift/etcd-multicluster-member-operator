@@ -2,22 +2,22 @@
 # bootstrap. Real quorums are projected by the control operator with the
 # full three-member initialCluster and cert-manager-issued secrets.
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
-kind: QuorumMember
+kind: Member
 metadata:
-  name: quorum1-dp1
-  namespace: quorum1
+  name: cluster1-dp1
+  namespace: cluster1
 spec:
-  quorumName: quorum1
-  memberName: quorum1-dp1
+  quorumName: cluster1
+  memberName: cluster1-dp1
   # Digest-pinned OKD origin-etcd (etcd 3.6.16); the tag->digest map
   # lives in harness/lib.sh (#16).
   image: quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5
   nodeName: dp1-control-plane
   advertisedAddress: 10.89.0.3   # dp1 node IP on the kind network
-  initialClusterToken: quorum1
+  initialClusterToken: cluster1
   initialCluster:
-    - name: quorum1-dp1
+    - name: cluster1-dp1
       peerURL: https://10.89.0.3:12380
   tls:
-    caSecretName: quorum1-ca
-    certSecretName: quorum1-dp1-tls
+    caSecretName: cluster1-ca
+    certSecretName: cluster1-dp1-tls

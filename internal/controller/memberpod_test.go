@@ -23,26 +23,26 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
+	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
-// fixtureMember builds a minimal QuorumMember for pod rendering.
-func fixtureMember(clusterState string) *quorumv1alpha1.QuorumMember {
-	return &quorumv1alpha1.QuorumMember{
-		ObjectMeta: metav1.ObjectMeta{Name: "quorum1-dp2", Namespace: "quorum1"},
-		Spec: quorumv1alpha1.QuorumMemberSpec{
-			QuorumName:          "quorum1",
-			MemberName:          "quorum1-dp2",
+// fixtureMember builds a minimal Member for pod rendering.
+func fixtureMember(clusterState string) *memberv1alpha1.Member {
+	return &memberv1alpha1.Member{
+		ObjectMeta: metav1.ObjectMeta{Name: "cluster1-dp2", Namespace: "cluster1"},
+		Spec: memberv1alpha1.MemberSpec{
+			QuorumName:          "cluster1",
+			MemberName:          "cluster1-dp2",
 			Image:               "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5",
 			NodeName:            "dp2-control-plane",
 			AdvertisedAddress:   "10.89.0.4",
-			InitialClusterToken: "quorum1",
+			InitialClusterToken: "cluster1",
 			InitialClusterState: clusterState,
-			InitialCluster: []quorumv1alpha1.MemberPeer{
-				{Name: "quorum1-dp1", PeerURL: "https://10.89.0.3:12380"},
-				{Name: "quorum1-dp2", PeerURL: "https://10.89.0.4:12380"},
+			InitialCluster: []memberv1alpha1.MemberPeer{
+				{Name: "cluster1-dp1", PeerURL: "https://10.89.0.3:12380"},
+				{Name: "cluster1-dp2", PeerURL: "https://10.89.0.4:12380"},
 			},
-			TLS: quorumv1alpha1.QuorumMemberTLS{CASecretName: "quorum1-ca", CertSecretName: "quorum1-dp2-tls"},
+			TLS: memberv1alpha1.MemberTLS{CASecretName: "cluster1-ca", CertSecretName: "cluster1-dp2-tls"},
 		},
 	}
 }

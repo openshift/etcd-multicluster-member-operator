@@ -17,16 +17,9 @@ rules:
   - update
   - watch
 - apiGroups:
-  - events.k8s.io
-  resources:
-  - events
-  verbs:
-  - create
-  - patch
-- apiGroups:
   - etcd-multicluster.managed.openshift.io
   resources:
-  - quorummembers
+  - members
   verbs:
   - create
   - delete
@@ -38,14 +31,21 @@ rules:
 - apiGroups:
   - etcd-multicluster.managed.openshift.io
   resources:
-  - quorummembers/finalizers
+  - members/finalizers
   verbs:
   - update
 - apiGroups:
   - etcd-multicluster.managed.openshift.io
   resources:
-  - quorummembers/status
+  - members/status
   verbs:
   - get
   - patch
   - update
+- apiGroups:
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch

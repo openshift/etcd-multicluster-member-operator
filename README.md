@@ -1,11 +1,11 @@
 # operator — data-plane member operator
 
-The `QuorumMember` operator. It runs on each data plane (member cluster)
-and turns one `QuorumMember` object into one running etcd member.
+The `Member` operator. It runs on each data plane (member cluster)
+and turns one `Member` object into one running etcd member.
 
 ## What it does
 
-- **`QuorumMember` API** (`etcd-multicluster.managed.openshift.io/v1alpha1`): everything needed to run
+- **`Member` API** (`etcd-multicluster.managed.openshift.io/v1alpha1`): everything needed to run
   one member — quorum and member name, operand image, node name,
   advertised address, client and peer ports, the initial cluster token,
   state (`new`/`existing`) and member list, data directory, and TLS secret
@@ -19,7 +19,7 @@ and turns one `QuorumMember` object into one running etcd member.
 
 It makes no cluster-membership decisions. Composition, joins, promotions
 and removals belong to the control operator; this operator renders exactly
-what the `QuorumMember` asks for.
+what the `Member` asks for.
 
 ## Build and test
 
