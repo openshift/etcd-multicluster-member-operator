@@ -378,6 +378,11 @@ func memberPod(m *quorumv1alpha1.QuorumMember, dataWiped bool) *corev1.Pod {
 						},
 					},
 					PeriodSeconds: 5,
+					// The OpenShift etcd image's etcdctl runs under the
+					// strict-FIPS Go runtime; a TLS handshake plus the
+					// linearized health read can exceed the probe's 1s
+					// default on the member's 100m CPU request (#16).
+					TimeoutSeconds: 5,
 				},
 			}},
 		},
