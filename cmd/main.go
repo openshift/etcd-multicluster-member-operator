@@ -35,8 +35,8 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
-	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-member/api/v1alpha1"
-	"gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-member/internal/controller"
+	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/internal/controller"
 	// +kubebuilder:scaffold:imports
 )
 

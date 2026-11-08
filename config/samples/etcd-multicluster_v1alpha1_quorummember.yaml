@@ -1,7 +1,7 @@
 # Single-member M2 gate sample (ADR-0016/0017): a self-only static
 # bootstrap. Real quorums are projected by the control operator with the
 # full three-member initialCluster and cert-manager-issued secrets.
-apiVersion: quorum.io/v1alpha1
+apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: QuorumMember
 metadata:
   name: quorum1-dp1

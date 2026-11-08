@@ -36,7 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-member/api/v1alpha1"
+	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
 const (
@@ -45,12 +45,12 @@ const (
 	defaultClientPort = 12379
 	defaultPeerPort   = 12380
 
-	labelQuorum = "quorum.io/quorum"
-	labelMember = "quorum.io/member"
+	labelQuorum = "etcd-multicluster.managed.openshift.io/quorum"
+	labelMember = "etcd-multicluster.managed.openshift.io/member"
 
 	// podHashAnnotation carries a hash of the rendered pod spec; any drift
 	// (image, ports, TLS refs, probes) triggers restart-in-place.
-	podHashAnnotation = "quorum.io/pod-template-hash"
+	podHashAnnotation = "etcd-multicluster.managed.openshift.io/pod-template-hash"
 
 	// Mount points and binary paths inside the member pod (OpenShift
 	// etcd image layout, #16: etcd, etcdctl and etcdutl at /usr/bin).
@@ -66,7 +66,7 @@ const (
 	// must keep the data). Read by the init container through the
 	// downward API, so the wipe decision never enters the pod spec —
 	// podTemplateHash stays stable across the join.
-	dataWipedAnnotation = "quorum.io/data-wiped"
+	dataWipedAnnotation = "etcd-multicluster.managed.openshift.io/data-wiped"
 )
 
 // QuorumMemberReconciler reconciles a QuorumMember object into a single
@@ -77,9 +77,9 @@ type QuorumMemberReconciler struct {
 	Recorder record.EventRecorder
 }
 
-// +kubebuilder:rbac:groups=quorum.io,resources=quorummembers,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=quorum.io,resources=quorummembers/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=quorum.io,resources=quorummembers/finalizers,verbs=update
+// +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=quorummembers,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=quorummembers/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=quorummembers/finalizers,verbs=update
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
