@@ -52,12 +52,21 @@ const (
 	// (image, ports, TLS refs, probes) triggers restart-in-place.
 	podHashAnnotation = "quorum.io/pod-template-hash"
 
-	// Mount points and binary paths inside the member pod (distroless
-	// etcd image: etcd and etcdctl at /usr/local/bin).
+	// Mount points and binary paths inside the member pod (OpenShift
+	// etcd image layout, #16: etcd, etcdctl and etcdutl at /usr/bin).
 	caCertDir  = "/etc/etcd/tls/ca"
 	serverCert = "/etc/etcd/tls/server"
 	memberData = "/var/lib/etcd-member"
-	etcdBin    = "/usr/local/bin/etcd"
+	etcdBin    = "/usr/bin/etcd"
+	etcdctlBin = "/usr/bin/etcdctl"
+
+	// dataWipedAnnotation steers the joiner's one-shot data-wipe init
+	// container (#16): "false" only on the first pod created for a
+	// QuorumMember, "true" on every later pod (restarts and image rolls
+	// must keep the data). Read by the init container through the
+	// downward API, so the wipe decision never enters the pod spec —
+	// podTemplateHash stays stable across the join.
+	dataWipedAnnotation = "quorum.io/data-wiped"
 )
 
 // QuorumMemberReconciler reconciles a QuorumMember object into a single
@@ -92,7 +101,7 @@ func (r *QuorumMemberReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		if client.IgnoreNotFound(err) != nil {
 			return ctrl.Result{}, err
 		}
-		desired := memberPod(&member)
+		desired := memberPod(&member, member.Status.PodName != "")
 		if err := controllerutil.SetControllerReference(&member, desired, r.Scheme); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -109,7 +118,7 @@ func (r *QuorumMemberReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// Restart-in-place on any rendered-spec drift (image included): same
 	// member identity (data dir), new operand/pod. Deleting the pod is
 	// enough; the next reconcile recreates (ADR-0017).
-	desired := memberPod(&member)
+	desired := memberPod(&member, member.Status.PodName != "")
 	if pod.Annotations[podHashAnnotation] != podTemplateHash(desired) {
 		if err := r.Delete(ctx, &pod); err != nil {
 			log.Error(err, "Failed to delete member Pod for update", "pod", podKey.Name)
@@ -214,7 +223,12 @@ func statusEqual(a, b quorumv1alpha1.QuorumMemberStatus) bool {
 // memberPod renders the desired member pod: bare (no workload controller —
 // hostNetwork port binding rules out rolling creates), pinned to the node
 // whose IP is the advertised address, mTLS on both listeners (ADR-0003).
-func memberPod(m *quorumv1alpha1.QuorumMember) *corev1.Pod {
+// dataWiped tells the one-shot join wipe whether this member's data was
+// already initialized (every pod after the first for this CR); it lands in
+// an annotation read by the init container through the downward API, never
+// in the pod spec, so the rendered spec — and with it podTemplateHash — is
+// identical for every recreation.
+func memberPod(m *quorumv1alpha1.QuorumMember, dataWiped bool) *corev1.Pod {
 	clientPort := m.Spec.ClientPort
 	if clientPort == 0 {
 		clientPort = defaultClientPort
@@ -262,11 +276,18 @@ func memberPod(m *quorumv1alpha1.QuorumMember) *corev1.Pod {
 		"--peer-client-cert-auth=true",
 	}
 
+	wiped := "true"
+	if !dataWiped {
+		wiped = "false"
+	}
+
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:        m.Spec.MemberName,
-			Namespace:   m.Namespace,
-			Annotations: map[string]string{},
+			Name:      m.Spec.MemberName,
+			Namespace: m.Namespace,
+			Annotations: map[string]string{
+				dataWipedAnnotation: wiped,
+			},
 			Labels: map[string]string{
 				labelQuorum:                    m.Spec.QuorumName,
 				labelMember:                    m.Spec.MemberName,
@@ -285,6 +306,7 @@ func memberPod(m *quorumv1alpha1.QuorumMember) *corev1.Pod {
 				Operator: corev1.TolerationOpExists,
 				Effect:   corev1.TaintEffectNoSchedule,
 			}},
+			InitContainers: joinWipeInitContainers(m.Spec.Image, clusterState),
 			Volumes: []corev1.Volume{
 				{
 					Name: "ca",
@@ -342,7 +364,7 @@ func memberPod(m *quorumv1alpha1.QuorumMember) *corev1.Pod {
 					ProbeHandler: corev1.ProbeHandler{
 						Exec: &corev1.ExecAction{
 							Command: []string{
-								"/usr/local/bin/etcdctl",
+								etcdctlBin,
 								// Probe the advertised address: the member
 								// cert covers the node IP (its SAN), which
 								// every peer and client uses — 127.0.0.1
@@ -356,10 +378,63 @@ func memberPod(m *quorumv1alpha1.QuorumMember) *corev1.Pod {
 						},
 					},
 					PeriodSeconds: 5,
+					// The OpenShift etcd image's etcdctl runs under the
+					// strict-FIPS Go runtime; a TLS handshake plus the
+					// linearized health read can exceed the probe's 1s
+					// default on the member's 100m CPU request (#16).
+					TimeoutSeconds: 5,
 				},
 			}},
 		},
 	}
+}
+
+// joinWipeInitContainers renders the one-shot stale-data wipe for
+// joining members (#16; it replaces the busybox cleaner pod the control
+// operator used to schedule on the data planes, closing that #4 shape).
+// A joining member must not boot onto data left behind by a previous
+// membership: etcd ignores the --initial-* flags whenever a data dir
+// exists and would resume a dead member ID instead of joining the live
+// cluster (ADR-0019). The wipe runs as an init container of the member
+// pod on the operand image itself — the OpenShift etcd image ships sh
+// and find and runs as root — so no separate image enters the supply
+// chain. Whether the wipe fires is decided by the dataWipedAnnotation
+// through the downward API (see memberPod): only the first pod created
+// for the QuorumMember wipes; restarts, image rolls and node reboots
+// of an initialized member keep its data.
+func joinWipeInitContainers(image, clusterState string) []corev1.Container {
+	if clusterState != "existing" {
+		// Founding members bootstrap a fresh cluster onto empty data;
+		// their data dir must never be wiped.
+		return nil
+	}
+	cmd := `if [ "${MEMBER_DATA_WIPED}" = "true" ]; then` +
+		` echo "member data already initialized; keeping ${MEMBER_DATA_DIR}";` +
+		` else find "${MEMBER_DATA_DIR}" -mindepth 1 -delete` +
+		` && echo "wiped stale member data in ${MEMBER_DATA_DIR}"; fi`
+	return []corev1.Container{{
+		Name:    "wipe-stale-data",
+		Image:   image,
+		Command: []string{"/usr/bin/sh", "-ec", cmd},
+		Env: []corev1.EnvVar{
+			{Name: "MEMBER_DATA_DIR", Value: memberData},
+			{
+				Name: "MEMBER_DATA_WIPED",
+				ValueFrom: &corev1.EnvVarSource{
+					FieldRef: &corev1.ObjectFieldSelector{
+						FieldPath: fmt.Sprintf("metadata.annotations['%s']", dataWipedAnnotation),
+					},
+				},
+			},
+		},
+		VolumeMounts: []corev1.VolumeMount{{Name: "data", MountPath: memberData}},
+		Resources: corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("10m"),
+				corev1.ResourceMemory: resource.MustParse("32Mi"),
+			},
+		},
+	}}
 }
 
 // SetupWithManager sets up the controller with the Manager.
