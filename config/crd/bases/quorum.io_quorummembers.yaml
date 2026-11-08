@@ -17,16 +17,16 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
-    - jsonPath: .status.ready
+    - description: Whether the member pod is running and ready
+      jsonPath: .status.conditions[?(@.type=='PodRunning')].status
       name: Ready
       type: string
-    - jsonPath: .status.podPhase
-      name: Phase
-      type: string
-    - jsonPath: .status.image
+    - description: Image the member pod currently runs
+      jsonPath: .status.image
       name: Image
       type: string
-    - jsonPath: .metadata.creationTimestamp
+    - description: Time since the member was created
+      jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
     name: v1alpha1
@@ -57,105 +57,158 @@ spec:
             description: spec defines the desired state of QuorumMember
             properties:
               advertisedAddress:
-                description: advertisedAddress is the node IP the member serves on.
+                description: |-
+                  advertisedAddress is the node IP the member serves on, in IPv4 or
+                  IPv6 textual form. It must not be empty and must be at most 45
+                  characters (the longest possible IP address representation).
+                maxLength: 45
                 minLength: 1
                 type: string
               clientPort:
+                default: 12379
                 description: |-
-                  clientPort is the etcd client port on the node (default 12379;
-                  kind control-plane nodes already bind 2379 for their own etcd —
-                  ADR-0013).
+                  clientPort is the etcd client port on the node. When omitted, the
+                  default is 12379, which is part of the API contract. The value must
+                  be between 1024 and 65535, inclusive.
+
+                  The non-standard value avoids kind control-plane nodes' own etcd,
+                  which binds 2379 and 2380.
+                format: int32
                 maximum: 65535
                 minimum: 1024
                 type: integer
               dataDir:
                 description: |-
-                  dataDir is the host path backing the member's data (hostPath volume;
-                  dev-harness scope only, ADR-0016).
+                  dataDir is the host path backing the member's data. When omitted,
+                  this means the user has no opinion and the value is left to the
+                  platform to choose a good default, which is subject to change over
+                  time. The current default is
+                  /var/lib/etcd-quorum/<quorumName>/<memberName>. It must not be
+                  empty and must be at most 1024 characters.
+                maxLength: 1024
+                minLength: 1
                 type: string
               image:
-                description: image is the operand image reference (registry-local
-                  in the harness).
+                description: |-
+                  image is the operand image reference for the etcd member. It must
+                  not be empty and must be at most 512 characters.
+                maxLength: 512
                 minLength: 1
                 type: string
               initialCluster:
                 description: |-
                   initialCluster is the member list the member boots with: for
-                  founding members the full static list (ADR-0017); for joining
-                  members the current voters plus themselves with state "existing".
-                  etcd ignores the --initial-* flags when a data dir exists, so
-                  restarts are safe.
+                  founding members the full static list, for joining members the
+                  current voters plus themselves. It must contain at least one and at
+                  most three entries.
+
+                  etcd ignores the --initial-* flags whenever a data dir exists, so
+                  restarts are safe and this field is immutable in effect. See
+                  ADR-0017 and ADR-0019 in the design repository.
                 items:
                   description: MemberPeer is one entry of the static etcd initial
                     cluster.
                   properties:
                     name:
-                      description: name is the etcd member name.
+                      description: |-
+                        name is the etcd member name. It must not be empty and must be at
+                        most 63 characters.
+                      maxLength: 63
                       minLength: 1
                       type: string
                     peerURL:
                       description: |-
-                        peerURL is the member's advertised peer URL
-                        (https://<nodeIP>:<peerPort>, ADR-0013).
+                        peerURL is the member's advertised peer URL. It must not be empty
+                        and must be at most 1024 characters.
+                      maxLength: 1024
                       minLength: 1
                       type: string
                   required:
                   - name
                   - peerURL
                   type: object
+                maxItems: 3
                 minItems: 1
                 type: array
+                x-kubernetes-list-type: atomic
               initialClusterState:
                 default: new
                 description: |-
-                  initialClusterState is "new" for founding members and "existing"
-                  for members joining a running cluster (learner flow, ADR-0019).
-                  Immutable in effect: etcd ignores the --initial-* flags whenever a
-                  data dir exists. Empty means "new" (pre-existing CRs).
+                  initialClusterState selects how the etcd member treats the
+                  bootstrap configuration. When set to new, the member bootstraps a
+                  fresh cluster from initialCluster. When set to existing, the member
+                  joins a cluster that is already running and must have been
+                  registered with it (for example as a learner) before it starts.
+                  When omitted, the default is new, which is part of the API
+                  contract.
                 enum:
                 - new
                 - existing
                 type: string
               initialClusterToken:
-                description: initialClusterToken is the etcd bootstrap token (the
-                  quorum name).
+                description: |-
+                  initialClusterToken is the etcd bootstrap token, by convention the
+                  quorum name. It must not be empty and must be at most 63
+                  characters.
+                maxLength: 63
                 minLength: 1
                 type: string
               memberName:
-                description: memberName is the etcd member name (--name); also the
-                  pod name.
+                description: |-
+                  memberName is the etcd member name (--name) and the member pod's
+                  name. It must not be empty and must be at most 63 characters.
+                maxLength: 63
                 minLength: 1
                 type: string
               nodeName:
                 description: |-
-                  nodeName is the node the member pod is pinned to (its IP is the
-                  advertised address; ADR-0016 hostNetwork placement).
+                  nodeName is the node the member pod is pinned to; its IP is the
+                  advertised address. It must not be empty and must be at most 253
+                  characters.
+                maxLength: 253
                 minLength: 1
                 type: string
               peerPort:
-                description: peerPort is the etcd peer port on the node (default 12380).
+                default: 12380
+                description: |-
+                  peerPort is the etcd peer port on the node. When omitted, the
+                  default is 12380, which is part of the API contract. The value must
+                  be between 1024 and 65535, inclusive.
+
+                  The non-standard value avoids kind control-plane nodes' own etcd,
+                  which binds 2379 and 2380.
+                format: int32
                 maximum: 65535
                 minimum: 1024
                 type: integer
               quorumName:
-                description: quorumName is the name of the owning quorum; used for
-                  labeling.
+                description: |-
+                  quorumName is the name of the owning quorum, used for labeling. It
+                  must not be empty and must be at most 63 characters.
+                maxLength: 63
                 minLength: 1
                 type: string
               tls:
                 description: |-
-                  tls references the Secrets holding the member's PKI material
-                  (ADR-0015): ca.crt in caSecretName, tls.crt/tls.key in
-                  certSecretName — the same certificate serves client and peer
-                  listeners and the peer client-auth role.
+                  tls references the Secrets holding the member's PKI material: the
+                  quorum CA (ca.crt) and the member serving certificate
+                  (tls.crt/tls.key), the same certificate serving the client and peer
+                  listeners and the peer client-auth role. It is required.
                 properties:
                   caSecretName:
-                    description: caSecretName holds ca.crt (the quorum CA).
+                    description: |-
+                      caSecretName is the name of the Secret holding the quorum CA
+                      (ca.crt) in this namespace. It must not be empty and must be at
+                      most 253 characters.
+                    maxLength: 253
                     minLength: 1
                     type: string
                   certSecretName:
-                    description: certSecretName holds tls.crt/tls.key (the member
-                      serving cert).
+                    description: |-
+                      certSecretName is the name of the Secret holding the member serving
+                      certificate (tls.crt and tls.key) in this namespace. It must not be
+                      empty and must be at most 253 characters.
+                    maxLength: 253
                     minLength: 1
                     type: string
                 required:
@@ -174,10 +227,15 @@ spec:
             type: object
           status:
             description: status defines the observed state of QuorumMember
+            minProperties: 1
             properties:
               conditions:
-                description: conditions represent the current state of the QuorumMember
-                  resource.
+                description: |-
+                  conditions represent the state of the member's pod as observed by
+                  the data-plane operator. The PodRunning condition is true when the
+                  member pod is running and ready; its reason distinguishes pending,
+                  failed, and not-ready states. The list must contain at least one
+                  and at most 32 entries.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -232,22 +290,34 @@ spec:
                   - status
                   - type
                   type: object
+                maxItems: 32
+                minItems: 1
                 type: array
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
               image:
-                description: image is the image the member pod currently runs.
+                description: |-
+                  image is the image the member pod currently runs. It must not be
+                  empty and must be at most 512 characters.
+                maxLength: 512
+                minLength: 1
                 type: string
+              observedGeneration:
+                description: |-
+                  observedGeneration is the generation most recently reconciled. It
+                  must be at least 1; the apiserver assigns generation 1 at creation,
+                  so 0 is never a valid observation.
+                format: int64
+                minimum: 1
+                type: integer
               podName:
-                description: podName is the member pod's name.
+                description: |-
+                  podName is the member pod's name. It must not be empty and must be
+                  at most 253 characters.
+                maxLength: 253
+                minLength: 1
                 type: string
-              podPhase:
-                description: podPhase is the member pod's phase.
-                type: string
-              ready:
-                description: ready is true when the member pod reports ready.
-                type: boolean
             type: object
         required:
         - spec

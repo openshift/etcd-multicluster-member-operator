@@ -165,25 +165,24 @@ func (r *QuorumMemberReconciler) updateStatus(ctx context.Context, member *quoru
 	log := logf.FromContext(ctx)
 
 	ready := podReady(pod)
-	reason, message := "PodRunning", "Member pod is running"
+	conditionStatus, reason, message := metav1.ConditionTrue, "PodRunning", "Member pod is running and ready"
 	switch {
 	case pod.Status.Phase == corev1.PodPending:
-		reason, message = "PodPending", "Member pod is pending"
+		conditionStatus, reason, message = metav1.ConditionFalse, "PodPending", "Member pod is pending"
 	case pod.Status.Phase == corev1.PodFailed:
-		reason, message = "PodFailed", "Member pod failed"
+		conditionStatus, reason, message = metav1.ConditionFalse, "PodFailed", "Member pod failed"
 	case pod.Status.Phase == corev1.PodRunning && !ready:
-		reason, message = "PodNotReady", "Member pod is running but not ready"
+		conditionStatus, reason, message = metav1.ConditionFalse, "PodNotReady", "Member pod is running but not ready"
 	}
 
 	status := quorumv1alpha1.QuorumMemberStatus{
-		PodName:  pod.Name,
-		PodPhase: string(pod.Status.Phase),
-		Ready:    ready,
-		Image:    podImage(pod),
+		ObservedGeneration: member.Generation,
+		PodName:            pod.Name,
+		Image:              podImage(pod),
 	}
 	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
 		Type:               "PodRunning",
-		Status:             conditionBool(pod.Status.Phase == corev1.PodRunning),
+		Status:             conditionStatus,
 		Reason:             reason,
 		Message:            message,
 		ObservedGeneration: member.Generation,
@@ -200,15 +199,8 @@ func (r *QuorumMemberReconciler) updateStatus(ctx context.Context, member *quoru
 	return ctrl.Result{}, nil
 }
 
-func conditionBool(b bool) metav1.ConditionStatus {
-	if b {
-		return metav1.ConditionTrue
-	}
-	return metav1.ConditionFalse
-}
-
 func statusEqual(a, b quorumv1alpha1.QuorumMemberStatus) bool {
-	if a.PodName != b.PodName || a.PodPhase != b.PodPhase || a.Ready != b.Ready || a.Image != b.Image {
+	if a.PodName != b.PodName || a.Image != b.Image || a.ObservedGeneration != b.ObservedGeneration {
 		return false
 	}
 	ca := meta.FindStatusCondition(a.Conditions, "PodRunning")
@@ -276,9 +268,9 @@ func memberPod(m *quorumv1alpha1.QuorumMember) *corev1.Pod {
 			Namespace:   m.Namespace,
 			Annotations: map[string]string{},
 			Labels: map[string]string{
-				labelQuorum:                   m.Spec.QuorumName,
-				labelMember:                   m.Spec.MemberName,
-				"app.kubernetes.io/name":      "etcd-member",
+				labelQuorum:                    m.Spec.QuorumName,
+				labelMember:                    m.Spec.MemberName,
+				"app.kubernetes.io/name":       "etcd-member",
 				"app.kubernetes.io/managed-by": "quorum-member-operator",
 			},
 		},

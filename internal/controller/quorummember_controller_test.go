@@ -54,7 +54,21 @@ var _ = Describe("QuorumMember Controller", func() {
 						Name:      resourceName,
 						Namespace: resourceNamespace,
 					},
-					// TODO(user): Specify other spec details if needed.
+					Spec: quorumv1alpha1.QuorumMemberSpec{
+						QuorumName:          "quorum1",
+						MemberName:          resourceName,
+						Image:               "kind-registry:5000/etcd-member:v3.5.35",
+						NodeName:            "node-1",
+						AdvertisedAddress:   "10.0.0.1",
+						InitialClusterToken: "quorum1",
+						InitialCluster: []quorumv1alpha1.MemberPeer{
+							{Name: resourceName, PeerURL: "https://10.0.0.1:12380"},
+						},
+						TLS: quorumv1alpha1.QuorumMemberTLS{
+							CASecretName:   "quorum1-ca",
+							CertSecretName: resourceName + "-tls",
+						},
+					},
 				}
 				Expect(k8sClient.Create(ctx, resource)).To(Succeed())
 			}
