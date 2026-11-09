@@ -83,8 +83,11 @@ spec:
                   this means the user has no opinion and the value is left to the
                   platform to choose a good default, which is subject to change over
                   time. The current default is
-                  /var/lib/etcd-quorum/<quorumName>/<memberName>. It must not be
-                  empty and must be at most 1024 characters.
+                  /var/lib/kubelet/etcd-multicluster/<quorumName>/<memberName>, which
+                  is node-local fast storage on the supported profiles; note that
+                  data under /var/lib/kubelet counts toward the kubelet's nodefs
+                  eviction thresholds. It must not be empty and must be at most 1024
+                  characters.
                 maxLength: 1024
                 minLength: 1
                 type: string

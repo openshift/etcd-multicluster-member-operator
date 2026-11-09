@@ -34,7 +34,7 @@ func fixtureMember(clusterState string) *memberv1alpha1.Member {
 			QuorumName:          "cluster1",
 			MemberName:          "cluster1-dp2",
 			Image:               "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5",
-			NodeName:            "dp2-control-plane",
+			NodeName:            "dp2-worker",
 			AdvertisedAddress:   "10.89.0.4",
 			InitialClusterToken: "cluster1",
 			InitialClusterState: clusterState,
@@ -95,5 +95,33 @@ var _ = Describe("memberPod rendering", func() {
 		wipe := memberPod(fixtureMember("existing"), false)
 		keep := memberPod(fixtureMember("existing"), true)
 		Expect(podTemplateHash(wipe)).To(Equal(podTemplateHash(keep)))
+	})
+
+	It("defaults the hostPath under /var/lib/kubelet when dataDir is omitted", func() {
+		pod := memberPod(fixtureMember("new"), true)
+		var path string
+		for _, v := range pod.Spec.Volumes {
+			if v.Name == "data" {
+				path = v.HostPath.Path
+			}
+		}
+		Expect(path).To(Equal("/var/lib/kubelet/etcd-multicluster/cluster1/cluster1-dp2"))
+		Expect(path).To(Equal(memberv1alpha1.DefaultDataDir("cluster1", "cluster1-dp2")))
+	})
+
+	It("honours an explicit dataDir", func() {
+		m := fixtureMember("new")
+		m.Spec.DataDir = "/mnt/fast/etcd"
+		pod := memberPod(m, true)
+		for _, v := range pod.Spec.Volumes {
+			if v.Name == "data" {
+				Expect(v.HostPath.Path).To(Equal("/mnt/fast/etcd"))
+			}
+		}
+	})
+
+	It("runs on ordinary workers: no control-plane toleration", func() {
+		pod := memberPod(fixtureMember("new"), true)
+		Expect(pod.Spec.Tolerations).To(BeEmpty())
 	})
 })

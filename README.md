@@ -11,9 +11,13 @@ and turns one `Member` object into one running etcd member.
   state (`new`/`existing`) and member list, data directory, and TLS secret
   references.
 - **Reconciles a single member Pod**: `hostNetwork`, pinned by
-  `nodeSelector` to the member's node, tolerating the control-plane taint,
-  with member data on a `hostPath` directory and TLS material mounted from
-  Secrets projected by the management-cluster operator.
+  `nodeSelector` to the member's node (an ordinary worker; no
+  control-plane toleration), with member data on a `hostPath` directory and
+  TLS material mounted from Secrets projected by the management-cluster
+  operator. The default data directory is
+  `/var/lib/kubelet/etcd-multicluster/<cluster>/<member>` (node-local fast
+  storage on the supported profiles); data under `/var/lib/kubelet` counts
+  toward the kubelet's nodefs eviction thresholds.
 - **Restart-in-place** on rendered-spec drift (image, ports, TLS refs).
 - **Status**: pod name, running image, and conditions.
 

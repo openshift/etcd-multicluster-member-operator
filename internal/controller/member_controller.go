@@ -239,7 +239,7 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool) *corev1.Pod {
 	}
 	dataDir := m.Spec.DataDir
 	if dataDir == "" {
-		dataDir = fmt.Sprintf("/var/lib/etcd-quorum/%s/%s", m.Spec.QuorumName, m.Spec.MemberName)
+		dataDir = memberv1alpha1.DefaultDataDir(m.Spec.QuorumName, m.Spec.MemberName)
 	}
 
 	peers := make([]string, 0, len(m.Spec.InitialCluster))
@@ -301,11 +301,6 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool) *corev1.Pod {
 			NodeSelector: map[string]string{
 				"kubernetes.io/hostname": m.Spec.NodeName,
 			},
-			Tolerations: []corev1.Toleration{{
-				Key:      "node-role.kubernetes.io/control-plane",
-				Operator: corev1.TolerationOpExists,
-				Effect:   corev1.TaintEffectNoSchedule,
-			}},
 			InitContainers: joinWipeInitContainers(m.Spec.Image, clusterState),
 			Volumes: []corev1.Volume{
 				{
