@@ -5,7 +5,11 @@ metadata:
     control-plane: controller-manager
     app.kubernetes.io/name: operator
     app.kubernetes.io/managed-by: kustomize
-  name: controller-manager-metrics-service
+  # "metrics" not "metrics-service": the full name after the namespace
+  # rename is etcd-multicluster-member-operator-controller-manager-metrics
+  # (60), and the 63-character DNS label limit leaves no room for the
+  # longer suffix.
+  name: controller-manager-metrics
   namespace: system
 spec:
   ports:
