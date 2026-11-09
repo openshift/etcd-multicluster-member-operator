@@ -36,7 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-member/api/v1alpha1"
+	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
 const (
@@ -45,12 +45,12 @@ const (
 	defaultClientPort = 12379
 	defaultPeerPort   = 12380
 
-	labelQuorum = "quorum.io/quorum"
-	labelMember = "quorum.io/member"
+	labelCluster = "etcd-multicluster.managed.openshift.io/cluster"
+	labelMember  = "etcd-multicluster.managed.openshift.io/member"
 
 	// podHashAnnotation carries a hash of the rendered pod spec; any drift
 	// (image, ports, TLS refs, probes) triggers restart-in-place.
-	podHashAnnotation = "quorum.io/pod-template-hash"
+	podHashAnnotation = "etcd-multicluster.managed.openshift.io/pod-template-hash"
 
 	// Mount points and binary paths inside the member pod (OpenShift
 	// etcd image layout, #16: etcd, etcdctl and etcdutl at /usr/bin).
@@ -62,34 +62,34 @@ const (
 
 	// dataWipedAnnotation steers the joiner's one-shot data-wipe init
 	// container (#16): "false" only on the first pod created for a
-	// QuorumMember, "true" on every later pod (restarts and image rolls
+	// Member, "true" on every later pod (restarts and image rolls
 	// must keep the data). Read by the init container through the
 	// downward API, so the wipe decision never enters the pod spec —
 	// podTemplateHash stays stable across the join.
-	dataWipedAnnotation = "quorum.io/data-wiped"
+	dataWipedAnnotation = "etcd-multicluster.managed.openshift.io/data-wiped"
 )
 
-// QuorumMemberReconciler reconciles a QuorumMember object into a single
+// MemberReconciler reconciles a Member object into a single
 // bare hostNetwork Pod running the etcd member (ADR-0016).
-type QuorumMemberReconciler struct {
+type MemberReconciler struct {
 	client.Client
 	Scheme   *runtime.Scheme
 	Recorder record.EventRecorder
 }
 
-// +kubebuilder:rbac:groups=quorum.io,resources=quorummembers,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=quorum.io,resources=quorummembers/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=quorum.io,resources=quorummembers/finalizers,verbs=update
+// +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=members,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=members/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=members/finalizers,verbs=update
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
-// Reconcile maintains exactly one member Pod per QuorumMember. Image drift
+// Reconcile maintains exactly one member Pod per Member. Image drift
 // is resolved by delete-and-recreate (restart-in-place: identity and data
 // survive in the hostPath data dir; ADR-0017).
-func (r *QuorumMemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	log := logf.FromContext(ctx).WithValues("quorummember", req.NamespacedName)
+func (r *MemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	log := logf.FromContext(ctx).WithValues("member", req.NamespacedName)
 
-	var member quorumv1alpha1.QuorumMember
+	var member memberv1alpha1.Member
 	if err := r.Get(ctx, req.NamespacedName, &member); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
@@ -146,7 +146,7 @@ func podTemplateHash(pod *corev1.Pod) string {
 }
 
 // record emits an event unless no recorder is configured (unit tests).
-func (r *QuorumMemberReconciler) record(m *quorumv1alpha1.QuorumMember, t, reason, msg string) {
+func (r *MemberReconciler) record(m *memberv1alpha1.Member, t, reason, msg string) {
 	if r.Recorder != nil {
 		r.Recorder.Event(m, t, reason, msg)
 	}
@@ -170,7 +170,7 @@ func podReady(pod *corev1.Pod) bool {
 	return false
 }
 
-func (r *QuorumMemberReconciler) updateStatus(ctx context.Context, member *quorumv1alpha1.QuorumMember, pod *corev1.Pod) (ctrl.Result, error) {
+func (r *MemberReconciler) updateStatus(ctx context.Context, member *memberv1alpha1.Member, pod *corev1.Pod) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
 	ready := podReady(pod)
@@ -184,7 +184,7 @@ func (r *QuorumMemberReconciler) updateStatus(ctx context.Context, member *quoru
 		conditionStatus, reason, message = metav1.ConditionFalse, "PodNotReady", "Member pod is running but not ready"
 	}
 
-	status := quorumv1alpha1.QuorumMemberStatus{
+	status := memberv1alpha1.MemberStatus{
 		ObservedGeneration: member.Generation,
 		PodName:            pod.Name,
 		Image:              podImage(pod),
@@ -202,13 +202,13 @@ func (r *QuorumMemberReconciler) updateStatus(ctx context.Context, member *quoru
 	}
 	member.Status = status
 	if err := r.Status().Update(ctx, member); err != nil {
-		log.Error(err, "Failed to update QuorumMember status")
+		log.Error(err, "Failed to update Member status")
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
 }
 
-func statusEqual(a, b quorumv1alpha1.QuorumMemberStatus) bool {
+func statusEqual(a, b memberv1alpha1.MemberStatus) bool {
 	if a.PodName != b.PodName || a.Image != b.Image || a.ObservedGeneration != b.ObservedGeneration {
 		return false
 	}
@@ -228,7 +228,7 @@ func statusEqual(a, b quorumv1alpha1.QuorumMemberStatus) bool {
 // an annotation read by the init container through the downward API, never
 // in the pod spec, so the rendered spec — and with it podTemplateHash — is
 // identical for every recreation.
-func memberPod(m *quorumv1alpha1.QuorumMember, dataWiped bool) *corev1.Pod {
+func memberPod(m *memberv1alpha1.Member, dataWiped bool) *corev1.Pod {
 	clientPort := m.Spec.ClientPort
 	if clientPort == 0 {
 		clientPort = defaultClientPort
@@ -289,7 +289,7 @@ func memberPod(m *quorumv1alpha1.QuorumMember, dataWiped bool) *corev1.Pod {
 				dataWipedAnnotation: wiped,
 			},
 			Labels: map[string]string{
-				labelQuorum:                    m.Spec.QuorumName,
+				labelCluster:                   m.Spec.QuorumName,
 				labelMember:                    m.Spec.MemberName,
 				"app.kubernetes.io/name":       "etcd-member",
 				"app.kubernetes.io/managed-by": "quorum-member-operator",
@@ -400,7 +400,7 @@ func memberPod(m *quorumv1alpha1.QuorumMember, dataWiped bool) *corev1.Pod {
 // and find and runs as root — so no separate image enters the supply
 // chain. Whether the wipe fires is decided by the dataWipedAnnotation
 // through the downward API (see memberPod): only the first pod created
-// for the QuorumMember wipes; restarts, image rolls and node reboots
+// for the Member wipes; restarts, image rolls and node reboots
 // of an initialized member keep its data.
 func joinWipeInitContainers(image, clusterState string) []corev1.Container {
 	if clusterState != "existing" {
@@ -438,13 +438,13 @@ func joinWipeInitContainers(image, clusterState string) []corev1.Container {
 }
 
 // SetupWithManager sets up the controller with the Manager.
-func (r *QuorumMemberReconciler) SetupWithManager(mgr ctrl.Manager) error {
+func (r *MemberReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Recorder == nil {
-		r.Recorder = mgr.GetEventRecorderFor("quorummember-controller")
+		r.Recorder = mgr.GetEventRecorderFor("member-controller")
 	}
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&quorumv1alpha1.QuorumMember{}).
+		For(&memberv1alpha1.Member{}).
 		Owns(&corev1.Pod{}).
-		Named("quorummember").
+		Named("member").
 		Complete(r)
 }

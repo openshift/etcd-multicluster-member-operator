@@ -30,7 +30,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-member/test/utils"
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/test/utils"
 )
 
 // namespace where the project is deployed in

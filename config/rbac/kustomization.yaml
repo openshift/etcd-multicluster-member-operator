@@ -22,7 +22,7 @@ resources:
 # default, aiding admins in cluster management. Those roles are
 # not used by the operator itself. You can comment the following lines
 # if you do not want those helpers be installed with your Project.
-- quorummember_admin_role.yaml
-- quorummember_editor_role.yaml
-- quorummember_viewer_role.yaml
+- member_admin_role.yaml
+- member_editor_role.yaml
+- member_viewer_role.yaml
 

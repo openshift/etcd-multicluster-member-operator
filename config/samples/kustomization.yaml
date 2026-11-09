@@ -1,4 +1,4 @@
 ## Append samples of your project ##
 resources:
-- quorum_v1alpha1_quorummember.yaml
+- etcd-multicluster_v1alpha1_member.yaml
 # +kubebuilder:scaffold:manifestskustomizesamples

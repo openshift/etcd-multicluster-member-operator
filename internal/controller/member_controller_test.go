@@ -27,10 +27,10 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-member/api/v1alpha1"
+	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
-var _ = Describe("QuorumMember Controller", func() {
+var _ = Describe("Member Controller", func() {
 	Context("When reconciling a resource", func() {
 		const (
 			resourceName      = "test-resource"
@@ -43,29 +43,29 @@ var _ = Describe("QuorumMember Controller", func() {
 			Name:      resourceName,
 			Namespace: resourceNamespace,
 		}
-		quorummember := &quorumv1alpha1.QuorumMember{}
+		member := &memberv1alpha1.Member{}
 
 		BeforeEach(func() {
-			By("creating the custom resource for the Kind QuorumMember")
-			err := k8sClient.Get(ctx, typeNamespacedName, quorummember)
+			By("creating the custom resource for the Kind Member")
+			err := k8sClient.Get(ctx, typeNamespacedName, member)
 			if err != nil && errors.IsNotFound(err) {
-				resource := &quorumv1alpha1.QuorumMember{
+				resource := &memberv1alpha1.Member{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      resourceName,
 						Namespace: resourceNamespace,
 					},
-					Spec: quorumv1alpha1.QuorumMemberSpec{
-						QuorumName:          "quorum1",
+					Spec: memberv1alpha1.MemberSpec{
+						QuorumName:          "cluster1",
 						MemberName:          resourceName,
 						Image:               "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5",
 						NodeName:            "node-1",
 						AdvertisedAddress:   "10.0.0.1",
-						InitialClusterToken: "quorum1",
-						InitialCluster: []quorumv1alpha1.MemberPeer{
+						InitialClusterToken: "cluster1",
+						InitialCluster: []memberv1alpha1.MemberPeer{
 							{Name: resourceName, PeerURL: "https://10.0.0.1:12380"},
 						},
-						TLS: quorumv1alpha1.QuorumMemberTLS{
-							CASecretName:   "quorum1-ca",
+						TLS: memberv1alpha1.MemberTLS{
+							CASecretName:   "cluster1-ca",
 							CertSecretName: resourceName + "-tls",
 						},
 					},
@@ -75,16 +75,16 @@ var _ = Describe("QuorumMember Controller", func() {
 		})
 
 		AfterEach(func() {
-			resource := &quorumv1alpha1.QuorumMember{}
+			resource := &memberv1alpha1.Member{}
 			err := k8sClient.Get(ctx, typeNamespacedName, resource)
 			Expect(err).NotTo(HaveOccurred())
 
-			By("Cleanup the specific resource instance QuorumMember")
+			By("Cleanup the specific resource instance Member")
 			Expect(k8sClient.Delete(ctx, resource)).To(Succeed())
 		})
 		It("should successfully reconcile the resource", func() {
 			By("Reconciling the created resource")
-			controllerReconciler := &QuorumMemberReconciler{
+			controllerReconciler := &MemberReconciler{
 				Client: k8sClient,
 				Scheme: k8sClient.Scheme(),
 			}

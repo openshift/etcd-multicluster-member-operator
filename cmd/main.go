@@ -35,8 +35,8 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
-	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-member/api/v1alpha1"
-	"gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-member/internal/controller"
+	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/internal/controller"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -48,7 +48,7 @@ var (
 func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 
-	utilruntime.Must(quorumv1alpha1.AddToScheme(scheme))
+	utilruntime.Must(memberv1alpha1.AddToScheme(scheme))
 	// +kubebuilder:scaffold:scheme
 }
 
@@ -181,11 +181,11 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := (&controller.QuorumMemberReconciler{
+	if err := (&controller.MemberReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
 	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "quorummember")
+		setupLog.Error(err, "Failed to create controller", "controller", "member")
 		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder
