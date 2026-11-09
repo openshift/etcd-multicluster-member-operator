@@ -29,6 +29,8 @@ var _ = Describe("memberService rendering", func() {
 		svc := memberService(fixtureMember("new"))
 		Expect(svc.Spec.Type).To(Equal(corev1.ServiceTypeNodePort))
 		Expect(svc.Spec.ExternalTrafficPolicy).To(Equal(corev1.ServiceExternalTrafficPolicyLocal))
+		Expect(svc.Spec.PublishNotReadyAddresses).To(BeTrue(),
+			"bootstrap peers must be reachable before the member is Ready")
 		Expect(svc.Name).To(Equal("cluster1-dp2"))
 		Expect(svc.Namespace).To(Equal("cluster1"))
 	})

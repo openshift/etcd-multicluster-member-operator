@@ -247,6 +247,12 @@ func memberPodPorts(m *memberv1alpha1.Member) (client, peer int32) {
 // --service-node-port-range; externalTrafficPolicy Local preserves the
 // source and matches the pinned-node advertise model (traffic dialed to
 // the member's node IP is served by the pod on that node).
+//
+// publishNotReadyAddresses is required for bootstrap: with Local policy a
+// not-Ready pod has no endpoint, so until the member is Ready its
+// NodePort refuses connections — but the member cannot become Ready (or
+// reach its peers) until that NodePort answers. Publishing the addresses
+// unconditionally breaks the cycle (ADR-0030).
 func memberService(m *memberv1alpha1.Member) *corev1.Service {
 	clientPort, peerPort := memberPodPorts(m)
 	return &corev1.Service{
@@ -256,9 +262,10 @@ func memberService(m *memberv1alpha1.Member) *corev1.Service {
 			Labels:    memberLabels(m),
 		},
 		Spec: corev1.ServiceSpec{
-			Type:                  corev1.ServiceTypeNodePort,
-			ExternalTrafficPolicy: corev1.ServiceExternalTrafficPolicyLocal,
-			Selector:              memberLabels(m),
+			Type:                     corev1.ServiceTypeNodePort,
+			ExternalTrafficPolicy:    corev1.ServiceExternalTrafficPolicyLocal,
+			PublishNotReadyAddresses: true,
+			Selector:                 memberLabels(m),
 			Ports: []corev1.ServicePort{
 				{
 					Name:       "client",
