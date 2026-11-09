@@ -315,7 +315,7 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool) *corev1.Pod {
 				labelCluster:                   m.Spec.QuorumName,
 				labelMember:                    m.Spec.MemberName,
 				"app.kubernetes.io/name":       "etcd-member",
-				"app.kubernetes.io/managed-by": "quorum-member-operator",
+				"app.kubernetes.io/managed-by": "etcd-multicluster-member-operator",
 			},
 		},
 		Spec: corev1.PodSpec{

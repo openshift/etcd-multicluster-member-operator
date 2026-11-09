@@ -54,8 +54,8 @@ var _ = Describe("member data cleanup rendering", func() {
 
 	It("pins the cleaner to the member's node and runs it in the given namespace", func() {
 		m := fixtureMember("new")
-		pod := cleanupPod(m, "quorum-member-operator-system")
-		Expect(pod.Namespace).To(Equal("quorum-member-operator-system"))
+		pod := cleanupPod(m, "etcd-multicluster-member-operator")
+		Expect(pod.Namespace).To(Equal("etcd-multicluster-member-operator"))
 		Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue("kubernetes.io/hostname", m.Spec.NodeName))
 		Expect(pod.Spec.Containers[0].Image).To(Equal(m.Spec.Image))
 		Expect(pod.Spec.RestartPolicy).To(Equal(corev1.RestartPolicyNever))

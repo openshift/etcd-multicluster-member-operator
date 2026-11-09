@@ -106,7 +106,7 @@ func cleanupPod(m *memberv1alpha1.Member, namespace string) *corev1.Pod {
 			Namespace: namespace,
 			Labels: map[string]string{
 				"app.kubernetes.io/name":       "etcd-member-cleanup",
-				"app.kubernetes.io/managed-by": "quorum-member-operator",
+				"app.kubernetes.io/managed-by": "etcd-multicluster-member-operator",
 				labelCleanup:                   "true",
 			},
 			Annotations: map[string]string{annCleanupOf: m.Namespace + "/" + m.Name},
