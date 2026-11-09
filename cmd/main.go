@@ -20,6 +20,7 @@ import (
 	"crypto/tls"
 	"flag"
 	"os"
+	"strings"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -181,9 +182,17 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Member-data cleaner pods run in the operator's own namespace.
+	podNamespace, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
+	if err != nil {
+		setupLog.Error(err, "Failed to read the operator namespace")
+		os.Exit(1)
+	}
+
 	if err := (&controller.MemberReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
+		Client:           mgr.GetClient(),
+		Scheme:           mgr.GetScheme(),
+		CleanupNamespace: strings.TrimSpace(string(podNamespace)),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "member")
 		os.Exit(1)

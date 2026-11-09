@@ -75,12 +75,18 @@ type MemberReconciler struct {
 	client.Client
 	Scheme   *runtime.Scheme
 	Recorder record.EventRecorder
+
+	// CleanupNamespace is where member-data cleaner pods run: the
+	// operator's own namespace, since the Member's namespace is terminating
+	// by the time its data is cleaned. Empty means the Member's namespace.
+	CleanupNamespace string
 }
 
 // +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=members,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=members/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=members/finalizers,verbs=update
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=core,resources=nodes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 // Reconcile maintains exactly one member Pod per Member. Image drift
@@ -92,6 +98,20 @@ func (r *MemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	var member memberv1alpha1.Member
 	if err := r.Get(ctx, req.NamespacedName, &member); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	// A deleted Member stops its pod and wipes its data before it goes
+	// (finalize); it never recreates the pod.
+	if !member.DeletionTimestamp.IsZero() {
+		if !controllerutil.ContainsFinalizer(&member, dataCleanupFinalizer) {
+			return ctrl.Result{}, nil
+		}
+		return r.finalize(ctx, &member)
+	}
+	if controllerutil.AddFinalizer(&member, dataCleanupFinalizer) {
+		if err := r.Update(ctx, &member); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	podKey := types.NamespacedName{Namespace: member.Namespace, Name: member.Spec.MemberName}
