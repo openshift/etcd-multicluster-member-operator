@@ -87,7 +87,10 @@ type MemberReconciler struct {
 // +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=members/finalizers,verbs=update
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=nodes,verbs=get;list;watch
-// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+// The recorder used here is client-go's EventRecorder, which writes core
+// v1 Events (POST /api/v1/namespaces/<ns>/events) — not events.k8s.io.
+// Granting events.k8s.io left every event denied in the member namespace.
+// +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 
 // Reconcile maintains exactly one member Pod per Member. Image drift
 // is resolved by delete-and-recreate (restart-in-place: identity and data
