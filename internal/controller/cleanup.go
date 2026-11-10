@@ -147,7 +147,8 @@ func ptrTo[T any](v T) *T { return &v }
 func (r *MemberReconciler) finalize(ctx context.Context, m *memberv1alpha1.Member) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
-	// 1. The member pod must be gone first.
+	// 1. The member pod must be gone first; its Service is removed with
+	// it so the NodePort stops answering immediately.
 	var pod corev1.Pod
 	err := r.Get(ctx, types.NamespacedName{Namespace: m.Namespace, Name: m.Spec.MemberName}, &pod)
 	switch {
@@ -157,8 +158,14 @@ func (r *MemberReconciler) finalize(ctx context.Context, m *memberv1alpha1.Membe
 				return ctrl.Result{}, err
 			}
 		}
+		if err := r.deleteMemberService(ctx, m); err != nil {
+			return ctrl.Result{}, err
+		}
 		return ctrl.Result{RequeueAfter: cleanupPoll}, nil
 	case !apierrors.IsNotFound(err):
+		return ctrl.Result{}, err
+	}
+	if err := r.deleteMemberService(ctx, m); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -208,6 +215,16 @@ func (r *MemberReconciler) finalize(ctx context.Context, m *memberv1alpha1.Membe
 		}
 	}
 	return ctrl.Result{RequeueAfter: cleanupPoll}, nil
+}
+
+// deleteMemberService removes the per-member NodePort Service. A Service
+// has no finalizers of its own, so the delete is synchronous.
+func (r *MemberReconciler) deleteMemberService(ctx context.Context, m *memberv1alpha1.Member) error {
+	svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: m.Namespace, Name: m.Spec.MemberName}}
+	if err := r.Delete(ctx, svc); err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	return nil
 }
 
 // release removes the finalizer.

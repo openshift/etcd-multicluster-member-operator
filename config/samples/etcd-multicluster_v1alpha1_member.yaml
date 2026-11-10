@@ -1,6 +1,9 @@
-# Single-member M2 gate sample (ADR-0016/0017): a self-only static
+# Single-member M2 gate sample (ADR-0017/0030): a self-only static
 # bootstrap. Real quorums are projected by the control operator with the
-# full three-member initialCluster and cert-manager-issued secrets.
+# full three-member initialCluster and cert-manager-issued secrets. The
+# member listens on the pod ports (2379/2380 by default) and advertises
+# the NodePorts its Service is assigned; this static sample states one
+# from the NodePort range (30000-32767).
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: Member
 metadata:
@@ -17,7 +20,7 @@ spec:
   initialClusterToken: cluster1
   initialCluster:
     - name: cluster1-dp1
-      peerURL: https://10.89.0.3:12380
+      peerURL: https://10.89.0.3:31876
   tls:
     caSecretName: cluster1-ca
     certSecretName: cluster1-dp1-tls

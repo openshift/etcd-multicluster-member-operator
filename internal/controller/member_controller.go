@@ -23,14 +23,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -40,10 +45,12 @@ import (
 )
 
 const (
-	// Member ports on the node: kind control-plane nodes already bind
-	// 2379/2380 for their own etcd (ADR-0013).
-	defaultClientPort = 12379
-	defaultPeerPort   = 12380
+	// Member pod ports: the member runs in the pod network, so its
+	// listeners cannot collide with a node's own etcd. The ports etcd
+	// advertises are the NodePorts the plane's API server assigns to the
+	// member's Service (ADR-0030).
+	defaultClientPort = 2379
+	defaultPeerPort   = 2380
 
 	labelCluster = "etcd-multicluster.managed.openshift.io/cluster"
 	labelMember  = "etcd-multicluster.managed.openshift.io/member"
@@ -67,14 +74,23 @@ const (
 	// downward API, so the wipe decision never enters the pod spec —
 	// podTemplateHash stays stable across the join.
 	dataWipedAnnotation = "etcd-multicluster.managed.openshift.io/data-wiped"
+
+	// requeueAwaitingBootstrap bounds how long a Member waits for the
+	// control operator to project its initialCluster (the spec update
+	// also triggers a watch event; this is the safety net).
+	requeueAwaitingBootstrap = 10 * time.Second
 )
 
-// MemberReconciler reconciles a Member object into a single
-// bare hostNetwork Pod running the etcd member (ADR-0016).
+// MemberReconciler reconciles a Member object into one pod-network Pod
+// running the etcd member plus the NodePort Service that publishes it on
+// the plane's nodes (ADR-0030).
 type MemberReconciler struct {
 	client.Client
-	Scheme   *runtime.Scheme
-	Recorder record.EventRecorder
+	// APIReader bypasses the informer cache for freshest-truth reads on
+	// a status-write conflict retry.
+	APIReader client.Reader
+	Scheme    *runtime.Scheme
+	Recorder  record.EventRecorder
 
 	// CleanupNamespace is where member-data cleaner pods run: the
 	// operator's own namespace, since the Member's namespace is terminating
@@ -86,15 +102,22 @@ type MemberReconciler struct {
 // +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=members/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=members/finalizers,verbs=update
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=nodes,verbs=get;list;watch
 // The recorder used here is client-go's EventRecorder, which writes core
 // v1 Events (POST /api/v1/namespaces/<ns>/events) — not events.k8s.io.
 // Granting events.k8s.io left every event denied in the member namespace.
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 
-// Reconcile maintains exactly one member Pod per Member. Image drift
-// is resolved by delete-and-recreate (restart-in-place: identity and data
-// survive in the hostPath data dir; ADR-0017).
+// Reconcile maintains exactly one member Service and one member Pod per
+// Member (ADR-0030). The Service is created first: leaving nodePort
+// unset makes the plane's API server assign the ports the member
+// advertises, synchronously, and they are published in status. The pod
+// renders only after the ports are known and the bootstrap configuration
+// (spec.initialCluster) has been projected by the control operator —
+// without it etcd cannot start. Image drift is resolved by
+// delete-and-recreate (restart-in-place: identity and data survive in the
+// hostPath data dir; ADR-0017).
 func (r *MemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx).WithValues("member", req.NamespacedName)
 
@@ -103,8 +126,8 @@ func (r *MemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	// A deleted Member stops its pod and wipes its data before it goes
-	// (finalize); it never recreates the pod.
+	// A deleted Member stops its pod, removes its Service and wipes its
+	// data before it goes (finalize); it never recreates them.
 	if !member.DeletionTimestamp.IsZero() {
 		if !controllerutil.ContainsFinalizer(&member, dataCleanupFinalizer) {
 			return ctrl.Result{}, nil
@@ -117,14 +140,53 @@ func (r *MemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		}
 	}
 
+	// 1. The Service first: it is what makes the member reachable at the
+	// advertised node:NodePort, and its ports must exist before the pod's
+	// flags can name them.
+	svc, err := r.ensureService(ctx, &member)
+	if err != nil {
+		log.Error(err, "Failed to ensure member Service")
+		return ctrl.Result{}, err
+	}
+	clientNodePort, peerNodePort := serviceNodePorts(svc)
+	if clientNodePort == 0 || peerNodePort == 0 {
+		// NodePort assignment is synchronous at create; a zero here means
+		// the object was not fully read back yet. Retry shortly.
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+	}
+
 	podKey := types.NamespacedName{Namespace: member.Namespace, Name: member.Spec.MemberName}
 	var pod corev1.Pod
-	err := r.Get(ctx, podKey, &pod)
-	if err != nil {
-		if client.IgnoreNotFound(err) != nil {
-			return ctrl.Result{}, err
+	err = r.Get(ctx, podKey, &pod)
+	if err != nil && client.IgnoreNotFound(err) != nil {
+		return ctrl.Result{}, err
+	}
+	podExists := err == nil
+
+	// 2. No bootstrap configuration yet: the member must not start. The
+	// control operator withholds initialCluster until every member of the
+	// quorum has published its NodePorts; wait rather than error.
+	if len(member.Spec.InitialCluster) == 0 {
+		if podExists && pod.DeletionTimestamp.IsZero() {
+			if err := r.Delete(ctx, &pod); err != nil {
+				return ctrl.Result{}, err
+			}
+			log.Info("Deleted member Pod until bootstrap configuration arrives", "pod", podKey.Name)
 		}
-		desired := memberPod(&member, member.Status.PodName != "")
+		r.record(&member, "Normal", "AwaitingInitialCluster",
+			"Service published; waiting for the quorum's bootstrap configuration")
+		res, err := r.updateStatus(ctx, &member, nil, clientNodePort, peerNodePort)
+		if err != nil {
+			return res, err
+		}
+		res.RequeueAfter = requeueAwaitingBootstrap
+		return res, nil
+	}
+
+	// 3. The member pod, pinned to its node (the hostPath data dir
+	// requires it), advertising the NodePorts the Service was assigned.
+	if !podExists {
+		desired := memberPod(&member, member.Status.PodName != "", clientNodePort, peerNodePort)
 		if err := controllerutil.SetControllerReference(&member, desired, r.Scheme); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -134,14 +196,15 @@ func (r *MemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			return ctrl.Result{}, err
 		}
 		r.record(&member, "Normal", "PodCreated", fmt.Sprintf("Created member pod %s", podKey.Name))
-		log.Info("Created member Pod", "pod", podKey.Name, "image", member.Spec.Image)
-		return ctrl.Result{}, nil
+		log.Info("Created member Pod", "pod", podKey.Name, "image", member.Spec.Image,
+			"clientNodePort", clientNodePort, "peerNodePort", peerNodePort)
+		return r.updateStatus(ctx, &member, desired, clientNodePort, peerNodePort)
 	}
 
 	// Restart-in-place on any rendered-spec drift (image included): same
 	// member identity (data dir), new operand/pod. Deleting the pod is
 	// enough; the next reconcile recreates (ADR-0017).
-	desired := memberPod(&member, member.Status.PodName != "")
+	desired := memberPod(&member, member.Status.PodName != "", clientNodePort, peerNodePort)
 	if pod.Annotations[podHashAnnotation] != podTemplateHash(desired) {
 		if err := r.Delete(ctx, &pod); err != nil {
 			log.Error(err, "Failed to delete member Pod for update", "pod", podKey.Name)
@@ -153,7 +216,125 @@ func (r *MemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, nil
 	}
 
-	return r.updateStatus(ctx, &member, &pod)
+	return r.updateStatus(ctx, &member, &pod, clientNodePort, peerNodePort)
+}
+
+// memberLabels are the labels shared by the member pod and its Service
+// selector.
+func memberLabels(m *memberv1alpha1.Member) map[string]string {
+	return map[string]string{
+		labelCluster:                   m.Spec.QuorumName,
+		labelMember:                    m.Spec.MemberName,
+		"app.kubernetes.io/name":       "etcd-member",
+		"app.kubernetes.io/managed-by": "etcd-multicluster-member-operator",
+	}
+}
+
+// memberPodPorts are the ports etcd listens on inside the pod.
+func memberPodPorts(m *memberv1alpha1.Member) (client, peer int32) {
+	client, peer = m.Spec.ClientPort, m.Spec.PeerPort
+	if client == 0 {
+		client = defaultClientPort
+	}
+	if peer == 0 {
+		peer = defaultPeerPort
+	}
+	return client, peer
+}
+
+// memberService renders the per-member NodePort Service. Both ports leave
+// nodePort unset, so the plane's API server assigns from its
+// --service-node-port-range; externalTrafficPolicy Local preserves the
+// source and matches the pinned-node advertise model (traffic dialed to
+// the member's node IP is served by the pod on that node).
+//
+// publishNotReadyAddresses is required for bootstrap: with Local policy a
+// not-Ready pod has no endpoint, so until the member is Ready its
+// NodePort refuses connections — but the member cannot become Ready (or
+// reach its peers) until that NodePort answers. Publishing the addresses
+// unconditionally breaks the cycle (ADR-0030).
+func memberService(m *memberv1alpha1.Member) *corev1.Service {
+	clientPort, peerPort := memberPodPorts(m)
+	return &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      m.Spec.MemberName,
+			Namespace: m.Namespace,
+			Labels:    memberLabels(m),
+		},
+		Spec: corev1.ServiceSpec{
+			Type:                     corev1.ServiceTypeNodePort,
+			ExternalTrafficPolicy:    corev1.ServiceExternalTrafficPolicyLocal,
+			PublishNotReadyAddresses: true,
+			Selector:                 memberLabels(m),
+			Ports: []corev1.ServicePort{
+				{
+					Name:       "client",
+					Protocol:   corev1.ProtocolTCP,
+					Port:       clientPort,
+					TargetPort: intstr.FromInt32(clientPort),
+				},
+				{
+					Name:       "peer",
+					Protocol:   corev1.ProtocolTCP,
+					Port:       peerPort,
+					TargetPort: intstr.FromInt32(peerPort),
+				},
+			},
+		},
+	}
+}
+
+// ensureService creates the member Service or adopts the existing one.
+// Adoption never reassigns ports: the NodePort the API server handed out
+// at creation is the member's advertised port for the life of the
+// Service, so it is copied across while the rest of the shape is
+// reconciled.
+func (r *MemberReconciler) ensureService(ctx context.Context, m *memberv1alpha1.Member) (*corev1.Service, error) {
+	desired := memberService(m)
+	if err := controllerutil.SetControllerReference(m, desired, r.Scheme); err != nil {
+		return nil, err
+	}
+	var svc corev1.Service
+	err := r.Get(ctx, client.ObjectKeyFromObject(desired), &svc)
+	if apierrors.IsNotFound(err) {
+		if err := r.Create(ctx, desired); err != nil {
+			return nil, err
+		}
+		return desired, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	wanted := desired.DeepCopy()
+	for i := range wanted.Spec.Ports {
+		for _, p := range svc.Spec.Ports {
+			if p.Name == wanted.Spec.Ports[i].Name {
+				wanted.Spec.Ports[i].NodePort = p.NodePort
+			}
+		}
+	}
+	if equality.Semantic.DeepEqual(svc.Spec, wanted.Spec) && equality.Semantic.DeepEqual(svc.Labels, wanted.Labels) {
+		return &svc, nil
+	}
+	svc.Spec = wanted.Spec
+	svc.Labels = wanted.Labels
+	if err := r.Update(ctx, &svc); err != nil {
+		return nil, err
+	}
+	return &svc, nil
+}
+
+// serviceNodePorts reads the assigned client and peer NodePorts.
+func serviceNodePorts(svc *corev1.Service) (client, peer int32) {
+	for _, p := range svc.Spec.Ports {
+		switch p.Name {
+		case "client":
+			client = p.NodePort
+		case "peer":
+			peer = p.NodePort
+		}
+	}
+	return client, peer
 }
 
 // podTemplateHash fingerprints the rendered pod spec for drift detection.
@@ -193,24 +374,33 @@ func podReady(pod *corev1.Pod) bool {
 	return false
 }
 
-func (r *MemberReconciler) updateStatus(ctx context.Context, member *memberv1alpha1.Member, pod *corev1.Pod) (ctrl.Result, error) {
-	log := logf.FromContext(ctx)
+func (r *MemberReconciler) updateStatus(ctx context.Context, member *memberv1alpha1.Member,
+	pod *corev1.Pod, clientNodePort, peerNodePort int32) (ctrl.Result, error) {
 
-	ready := podReady(pod)
 	conditionStatus, reason, message := metav1.ConditionTrue, "PodRunning", "Member pod is running and ready"
 	switch {
+	case pod == nil:
+		conditionStatus, reason, message = metav1.ConditionFalse, "AwaitingInitialCluster",
+			"Waiting for the quorum's bootstrap configuration"
+	case pod.Status.Phase == "":
+		conditionStatus, reason, message = metav1.ConditionFalse, "PodStarting",
+			"Member pod has been created"
 	case pod.Status.Phase == corev1.PodPending:
 		conditionStatus, reason, message = metav1.ConditionFalse, "PodPending", "Member pod is pending"
 	case pod.Status.Phase == corev1.PodFailed:
 		conditionStatus, reason, message = metav1.ConditionFalse, "PodFailed", "Member pod failed"
-	case pod.Status.Phase == corev1.PodRunning && !ready:
+	case pod.Status.Phase == corev1.PodRunning && !podReady(pod):
 		conditionStatus, reason, message = metav1.ConditionFalse, "PodNotReady", "Member pod is running but not ready"
 	}
 
 	status := memberv1alpha1.MemberStatus{
 		ObservedGeneration: member.Generation,
-		PodName:            pod.Name,
-		Image:              podImage(pod),
+		ClientNodePort:     clientNodePort,
+		PeerNodePort:       peerNodePort,
+	}
+	if pod != nil {
+		status.PodName = pod.Name
+		status.Image = podImage(pod)
 	}
 	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
 		Type:               "PodRunning",
@@ -224,15 +414,49 @@ func (r *MemberReconciler) updateStatus(ctx context.Context, member *memberv1alp
 		return ctrl.Result{}, nil
 	}
 	member.Status = status
-	if err := r.Status().Update(ctx, member); err != nil {
-		log.Error(err, "Failed to update Member status")
+	if err := r.persistStatus(ctx, member); err != nil {
+		logf.FromContext(ctx).Error(err, "Failed to update Member status")
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
 }
 
+// persistStatus writes the Member status, retrying on conflict against a
+// fresh copy so a concurrent status write cannot discard the ports.
+func (r *MemberReconciler) persistStatus(ctx context.Context, member *memberv1alpha1.Member) error {
+	want := member.Status.DeepCopy()
+	first := true
+	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		if !first {
+			var live memberv1alpha1.Member
+			if err := r.freshReader().Get(ctx, client.ObjectKeyFromObject(member), &live); err != nil {
+				return err
+			}
+			if equality.Semantic.DeepEqual(live.Status, *want) {
+				*member = live
+				return nil // the server already holds exactly this status
+			}
+			live.Status = *want.DeepCopy()
+			*member = live
+		}
+		first = false
+		return r.Status().Update(ctx, member)
+	})
+}
+
+// freshReader returns the uncached API reader when the manager provided
+// one, so a conflict retry never re-reads the stale informer copy that
+// caused the conflict.
+func (r *MemberReconciler) freshReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
 func statusEqual(a, b memberv1alpha1.MemberStatus) bool {
-	if a.PodName != b.PodName || a.Image != b.Image || a.ObservedGeneration != b.ObservedGeneration {
+	if a.PodName != b.PodName || a.Image != b.Image || a.ObservedGeneration != b.ObservedGeneration ||
+		a.ClientNodePort != b.ClientNodePort || a.PeerNodePort != b.PeerNodePort {
 		return false
 	}
 	ca := meta.FindStatusCondition(a.Conditions, "PodRunning")
@@ -243,23 +467,18 @@ func statusEqual(a, b memberv1alpha1.MemberStatus) bool {
 	return ca.Status == cb.Status && ca.Reason == cb.Reason
 }
 
-// memberPod renders the desired member pod: bare (no workload controller —
-// hostNetwork port binding rules out rolling creates), pinned to the node
-// whose IP is the advertised address, mTLS on both listeners (ADR-0003).
+// memberPod renders the desired member pod: bare (no workload controller),
+// pod-network, pinned to the node whose IP is the advertised address, mTLS
+// on both listeners (ADR-0003), with the standard behind-NAT listen/
+// advertise split — etcd listens on the pod ports and advertises the
+// NodePorts its Service was assigned (ADR-0030).
 // dataWiped tells the one-shot join wipe whether this member's data was
 // already initialized (every pod after the first for this CR); it lands in
 // an annotation read by the init container through the downward API, never
 // in the pod spec, so the rendered spec — and with it podTemplateHash — is
 // identical for every recreation.
-func memberPod(m *memberv1alpha1.Member, dataWiped bool) *corev1.Pod {
-	clientPort := m.Spec.ClientPort
-	if clientPort == 0 {
-		clientPort = defaultClientPort
-	}
-	peerPort := m.Spec.PeerPort
-	if peerPort == 0 {
-		peerPort = defaultPeerPort
-	}
+func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort, peerNodePort int32) *corev1.Pod {
+	clientPort, peerPort := memberPodPorts(m)
 	dataDir := m.Spec.DataDir
 	if dataDir == "" {
 		dataDir = memberv1alpha1.DefaultDataDir(m.Spec.QuorumName, m.Spec.MemberName)
@@ -281,9 +500,9 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool) *corev1.Pod {
 		fmt.Sprintf("--name=%s", m.Spec.MemberName),
 		fmt.Sprintf("--data-dir=%s", memberData),
 		fmt.Sprintf("--listen-client-urls=https://0.0.0.0:%d", clientPort),
-		fmt.Sprintf("--advertise-client-urls=https://%s:%d", addr, clientPort),
+		fmt.Sprintf("--advertise-client-urls=https://%s:%d", addr, clientNodePort),
 		fmt.Sprintf("--listen-peer-urls=https://0.0.0.0:%d", peerPort),
-		fmt.Sprintf("--initial-advertise-peer-urls=https://%s:%d", addr, peerPort),
+		fmt.Sprintf("--initial-advertise-peer-urls=https://%s:%d", addr, peerNodePort),
 		fmt.Sprintf("--initial-cluster=%s", strings.Join(peers, ",")),
 		fmt.Sprintf("--initial-cluster-state=%s", clusterState),
 		fmt.Sprintf("--initial-cluster-token=%s", m.Spec.InitialClusterToken),
@@ -311,16 +530,10 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool) *corev1.Pod {
 			Annotations: map[string]string{
 				dataWipedAnnotation: wiped,
 			},
-			Labels: map[string]string{
-				labelCluster:                   m.Spec.QuorumName,
-				labelMember:                    m.Spec.MemberName,
-				"app.kubernetes.io/name":       "etcd-member",
-				"app.kubernetes.io/managed-by": "etcd-multicluster-member-operator",
-			},
+			Labels: memberLabels(m),
 		},
 		Spec: corev1.PodSpec{
-			HostNetwork: true,
-			DNSPolicy:   corev1.DNSClusterFirstWithHostNet,
+			DNSPolicy: corev1.DNSClusterFirst,
 			NodeSelector: map[string]string{
 				"kubernetes.io/hostname": m.Spec.NodeName,
 			},
@@ -387,7 +600,7 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool) *corev1.Pod {
 								// cert covers the node IP (its SAN), which
 								// every peer and client uses — 127.0.0.1
 								// is not necessarily in the SANs.
-								fmt.Sprintf("--endpoints=https://%s:%d", addr, clientPort),
+								fmt.Sprintf("--endpoints=https://%s:%d", addr, clientNodePort),
 								fmt.Sprintf("--cacert=%s/ca.crt", caCertDir),
 								fmt.Sprintf("--cert=%s/tls.crt", serverCert),
 								fmt.Sprintf("--key=%s/tls.key", serverCert),
@@ -460,9 +673,13 @@ func (r *MemberReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Recorder == nil {
 		r.Recorder = mgr.GetEventRecorderFor("member-controller")
 	}
+	if r.APIReader == nil {
+		r.APIReader = mgr.GetAPIReader()
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&memberv1alpha1.Member{}).
 		Owns(&corev1.Pod{}).
+		Owns(&corev1.Service{}).
 		Named("member").
 		Complete(r)
 }
