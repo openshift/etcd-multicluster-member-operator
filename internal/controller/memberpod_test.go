@@ -203,6 +203,17 @@ var _ = Describe("memberPod rendering", func() {
 		}
 	})
 
+	It("skips the peer client-cert SAN check for every backing", func() {
+		// Uniform peer path (ADR-0032 D6): the member Service uses
+		// Cluster traffic policy for both backings, so kube-proxy SNATs peer
+		// connections and etcd's SAN-vs-source check can never pass. The CA
+		// chain and --peer-client-cert-auth still authenticate peers.
+		Expect(podArg(memberPod(fixtureMember("new"), true, fixtureClientNodePort, fixturePeerNodePort),
+			"--peer-skip-client-san-verification")).To(Equal("true"))
+		Expect(podArg(memberPod(fixturePVCBackedMember("new"), true, fixtureClientNodePort, fixturePeerNodePort),
+			"--peer-skip-client-san-verification")).To(Equal("true"))
+	})
+
 	It("keeps the hostPath data volume and the hostname pin without templates", func() {
 		// Regression guard: the hostPath default is untouched by the PVC
 		// path — a member is one backing or the other, never both.

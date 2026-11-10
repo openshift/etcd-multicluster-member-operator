@@ -260,16 +260,21 @@ func memberPodPorts(m *memberv1alpha1.Member) (client, peer int32) {
 // nodePort unset, so the plane's API server assigns from its
 // --service-node-port-range.
 //
-// The traffic policy follows the backing, decided from the spec alone so
-// the rendered Service is deterministic (the pod render branches the same
-// way, keeping podTemplateHash stable per backing). A
-// hostPath member is node-pinned and its data lives on that node, so
-// externalTrafficPolicy Local preserves the source and matches the
-// pinned-node advertise model (traffic dialed to the member's node IP is
-// served by the pod on that node). A PVC-backed member is unpinned (its
-// data is the claim) and may run on any node, so Local would make
-// nodeIP:nodePort go dark on every reschedule; Cluster keeps the
-// advertisement "any live node in the plane" (ADR-0032).
+// The traffic policy is Cluster for every member, whatever the backing
+// (ADR-0032 D6). A quorum may span Dataplanes with different
+// backings — one hostPath, another carrying a volume template — so the
+// peer path must behave identically for every member. Cluster keeps the
+// advertisement "any live node in the plane", which is required for an
+// unpinned PVC-backed member, and keeps the peer path uniform across
+// backings. Its cost is that kube-proxy SNATs peer
+// connections reached via a non-hosting node, rewriting the source to a
+// masquerade address; etcd's peer listener matches the client
+// certificate's SANs against that source, which no certificate can
+// satisfy. The member operator therefore renders
+// --peer-skip-client-san-verification for every peer listener (see
+// memberPod); CA-chain client-cert authentication (ADR-0003) still gates
+// it. Local would preserve the source but pins reachability to the pod's
+// node, which is exactly the coupling Cluster removes, so it is not used.
 //
 // publishNotReadyAddresses is required for bootstrap either way: the
 // member cannot become Ready (or reach its peers) until that NodePort
@@ -277,10 +282,6 @@ func memberPodPorts(m *memberv1alpha1.Member) (client, peer int32) {
 // (ADR-0030).
 func memberService(m *memberv1alpha1.Member) *corev1.Service {
 	clientPort, peerPort := memberPodPorts(m)
-	policy := corev1.ServiceExternalTrafficPolicyLocal
-	if memberPVCBacked(m) {
-		policy = corev1.ServiceExternalTrafficPolicyCluster
-	}
 	return &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      m.Spec.MemberName,
@@ -289,7 +290,7 @@ func memberService(m *memberv1alpha1.Member) *corev1.Service {
 		},
 		Spec: corev1.ServiceSpec{
 			Type:                     corev1.ServiceTypeNodePort,
-			ExternalTrafficPolicy:    policy,
+			ExternalTrafficPolicy:    corev1.ServiceExternalTrafficPolicyCluster,
 			PublishNotReadyAddresses: true,
 			Selector:                 memberLabels(m),
 			Ports: []corev1.ServicePort{
@@ -620,6 +621,14 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort, peerNod
 		fmt.Sprintf("--peer-key-file=%s/tls.key", serverCert),
 		fmt.Sprintf("--peer-trusted-ca-file=%s/ca.crt", caCertDir),
 		"--peer-client-cert-auth=true",
+		// The member Service uses externalTrafficPolicy Cluster for every
+		// backing, so kube-proxy SNATs peer connections reached through a
+		// non-hosting node and etcd's peer listener would match the client
+		// certificate's SANs against the masquerade address, failing every
+		// handshake (ADR-0032 D6). Skip only that SAN-vs-source
+		// check: the trusted CA and --peer-client-cert-auth still gate the
+		// peer listener (ADR-0003).
+		"--peer-skip-client-san-verification=true",
 	}
 
 	wiped := "true"
