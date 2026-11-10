@@ -28,7 +28,7 @@ var _ = Describe("memberService rendering", func() {
 	It("is a NodePort Service that leaves nodePort for the API server to assign", func() {
 		svc := memberService(fixtureMember("new"))
 		Expect(svc.Spec.Type).To(Equal(corev1.ServiceTypeNodePort))
-		Expect(svc.Spec.ExternalTrafficPolicy).To(Equal(corev1.ServiceExternalTrafficPolicyLocal))
+		Expect(svc.Spec.ExternalTrafficPolicy).To(Equal(corev1.ServiceExternalTrafficPolicyCluster))
 		Expect(svc.Spec.PublishNotReadyAddresses).To(BeTrue(),
 			"bootstrap peers must be reachable before the member is Ready")
 		Expect(svc.Name).To(Equal("cluster1-dp2"))
@@ -55,5 +55,24 @@ var _ = Describe("memberService rendering", func() {
 		Expect(svc.Spec.Selector).To(Equal(memberLabels(m)))
 		Expect(svc.Spec.Ports[0].TargetPort).To(Equal(intstr.FromInt32(12379)))
 		Expect(svc.Spec.Ports[1].TargetPort).To(Equal(intstr.FromInt32(12380)))
+	})
+
+	It("uses Cluster traffic policy for a hostPath member too", func() {
+		// Uniform peer path (ADR-0032 D6): a quorum can span planes
+		// with different backings, so the Service policy never depends on
+		// the backing. Cluster SNATs the peer source; the pod render skips
+		// the peer SAN-vs-source check to match.
+		Expect(memberService(fixtureMember("new")).Spec.ExternalTrafficPolicy).
+			To(Equal(corev1.ServiceExternalTrafficPolicyCluster))
+	})
+
+	It("uses Cluster traffic policy for a PVC-backed member", func() {
+		// The member pod is unpinned, so nodeIP:nodePort must answer on any
+		// live node of the plane, not only on the pod's node.
+		svc := memberService(fixturePVCBackedMember("new"))
+		Expect(svc.Spec.ExternalTrafficPolicy).To(Equal(corev1.ServiceExternalTrafficPolicyCluster))
+		Expect(svc.Spec.PublishNotReadyAddresses).To(BeTrue(),
+			"bootstrap still needs the endpoints published before Ready")
+		Expect(svc.Spec.Type).To(Equal(corev1.ServiceTypeNodePort))
 	})
 })

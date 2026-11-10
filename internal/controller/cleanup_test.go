@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -122,6 +123,46 @@ var _ = Describe("Member deletion", func() {
 		reconcileOnce(m)
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, keyOf(m), &memberv1alpha1.Member{}))).To(BeTrue())
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key, &corev1.Pod{}))).To(BeTrue(), "cleaner removed")
+	})
+
+	It("deletes the PVCs of a PVC-backed member and schedules no cleaner pod", func() {
+		m := fixturePVCBackedMember("new")
+		m.Name, m.Namespace, m.Spec.MemberName = "del-pvc", testNamespace, "del-pvc"
+		m.ResourceVersion = ""
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		reconcileOnce(m) // finalizer, Service, claim, pod
+
+		claimKey := types.NamespacedName{Namespace: testNamespace, Name: "del-pvc-data"}
+		Expect(k8sClient.Get(ctx, claimKey, &corev1.PersistentVolumeClaim{})).To(Succeed())
+
+		Expect(k8sClient.Delete(ctx, m)).To(Succeed())
+		deadline := time.Now().Add(20 * time.Second)
+		for {
+			reconcileOnce(m)
+			if apierrors.IsNotFound(k8sClient.Get(ctx, keyOf(m), &memberv1alpha1.Member{})) {
+				break
+			}
+			if time.Now().After(deadline) {
+				Fail("Member was not released")
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+
+		By("requesting deletion of the member's claim")
+		var claim corev1.PersistentVolumeClaim
+		err := k8sClient.Get(ctx, claimKey, &claim)
+		if err == nil {
+			// envtest has no PV controller to drop the pvc-protection
+			// finalizer, so the claim is left terminating; the finalizer's
+			// contract is to request the delete, not to wait on the volume.
+			Expect(claim.DeletionTimestamp).NotTo(BeNil(), "cleanup must delete the claim")
+		} else {
+			Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		}
+
+		cleanerKey := types.NamespacedName{Namespace: testNamespace, Name: cleanupPodName(m)}
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, cleanerKey, &corev1.Pod{}))).To(BeTrue(),
+			"a PVC-backed member needs no hostPath cleaner pod")
 	})
 })
 

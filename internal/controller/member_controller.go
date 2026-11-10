@@ -67,6 +67,11 @@ const (
 	etcdBin    = "/usr/bin/etcd"
 	etcdctlBin = "/usr/bin/etcdctl"
 
+	// dataClaimName is the claim template honored today: it is the only
+	// claim the member pod mounts. A wal claim is reserved (#15) and a
+	// member without any template uses the hostPath default.
+	dataClaimName = "data"
+
 	// dataWipedAnnotation steers the joiner's one-shot data-wipe init
 	// container (#16): "false" only on the first pod created for a
 	// Member, "true" on every later pod (restarts and image rolls
@@ -103,21 +108,22 @@ type MemberReconciler struct {
 // +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=members/finalizers,verbs=update
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=core,resources=nodes,verbs=get;list;watch
 // The recorder used here is client-go's EventRecorder, which writes core
 // v1 Events (POST /api/v1/namespaces/<ns>/events) — not events.k8s.io.
 // Granting events.k8s.io left every event denied in the member namespace.
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 
-// Reconcile maintains exactly one member Service and one member Pod per
-// Member (ADR-0030). The Service is created first: leaving nodePort
-// unset makes the plane's API server assign the ports the member
-// advertises, synchronously, and they are published in status. The pod
-// renders only after the ports are known and the bootstrap configuration
-// (spec.initialCluster) has been projected by the control operator —
-// without it etcd cannot start. Image drift is resolved by
-// delete-and-recreate (restart-in-place: identity and data survive in the
-// hostPath data dir; ADR-0017).
+// Reconcile maintains exactly one member Service, the member's data claims
+// (when it is PVC-backed) and one member Pod per Member (ADR-0030). The
+// Service is created first: leaving nodePort unset makes the plane's API
+// server assign the ports the member advertises, synchronously, and they
+// are published in status. The pod renders only after the ports are known
+// and the bootstrap configuration (spec.initialCluster) has been projected
+// by the control operator — without it etcd cannot start. Image drift is
+// resolved by delete-and-recreate (restart-in-place: identity and data
+// survive in the hostPath data dir or the data claim; ADR-0017).
 func (r *MemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx).WithValues("member", req.NamespacedName)
 
@@ -163,7 +169,14 @@ func (r *MemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 	podExists := err == nil
 
-	// 2. No bootstrap configuration yet: the member must not start. The
+	// 2. The data claims, for a PVC-backed member: the pod mounts them, so
+	// they must exist first. A hostPath member has none and skips this.
+	if err := r.ensurePVCs(ctx, &member); err != nil {
+		log.Error(err, "Failed to ensure member PVCs")
+		return ctrl.Result{}, err
+	}
+
+	// 3. No bootstrap configuration yet: the member must not start. The
 	// control operator withholds initialCluster until every member of the
 	// quorum has published its NodePorts; wait rather than error.
 	if len(member.Spec.InitialCluster) == 0 {
@@ -183,8 +196,9 @@ func (r *MemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return res, nil
 	}
 
-	// 3. The member pod, pinned to its node (the hostPath data dir
-	// requires it), advertising the NodePorts the Service was assigned.
+	// 4. The member pod, pinned to its node for a hostPath member (the data
+	// dir requires it) and free to reschedule for a PVC-backed one,
+	// advertising the NodePorts the Service was assigned.
 	if !podExists {
 		desired := memberPod(&member, member.Status.PodName != "", clientNodePort, peerNodePort)
 		if err := controllerutil.SetControllerReference(&member, desired, r.Scheme); err != nil {
@@ -244,15 +258,28 @@ func memberPodPorts(m *memberv1alpha1.Member) (client, peer int32) {
 
 // memberService renders the per-member NodePort Service. Both ports leave
 // nodePort unset, so the plane's API server assigns from its
-// --service-node-port-range; externalTrafficPolicy Local preserves the
-// source and matches the pinned-node advertise model (traffic dialed to
-// the member's node IP is served by the pod on that node).
+// --service-node-port-range.
 //
-// publishNotReadyAddresses is required for bootstrap: with Local policy a
-// not-Ready pod has no endpoint, so until the member is Ready its
-// NodePort refuses connections — but the member cannot become Ready (or
-// reach its peers) until that NodePort answers. Publishing the addresses
-// unconditionally breaks the cycle (ADR-0030).
+// The traffic policy is Cluster for every member, whatever the backing
+// (ADR-0032 D6). A quorum may span Dataplanes with different
+// backings — one hostPath, another carrying a volume template — so the
+// peer path must behave identically for every member. Cluster keeps the
+// advertisement "any live node in the plane", which is required for an
+// unpinned PVC-backed member, and keeps the peer path uniform across
+// backings. Its cost is that kube-proxy SNATs peer
+// connections reached via a non-hosting node, rewriting the source to a
+// masquerade address; etcd's peer listener matches the client
+// certificate's SANs against that source, which no certificate can
+// satisfy. The member operator therefore renders
+// --peer-skip-client-san-verification for every peer listener (see
+// memberPod); CA-chain client-cert authentication (ADR-0003) still gates
+// it. Local would preserve the source but pins reachability to the pod's
+// node, which is exactly the coupling Cluster removes, so it is not used.
+//
+// publishNotReadyAddresses is required for bootstrap either way: the
+// member cannot become Ready (or reach its peers) until that NodePort
+// answers, so endpoints must be published before the member is Ready
+// (ADR-0030).
 func memberService(m *memberv1alpha1.Member) *corev1.Service {
 	clientPort, peerPort := memberPodPorts(m)
 	return &corev1.Service{
@@ -263,7 +290,7 @@ func memberService(m *memberv1alpha1.Member) *corev1.Service {
 		},
 		Spec: corev1.ServiceSpec{
 			Type:                     corev1.ServiceTypeNodePort,
-			ExternalTrafficPolicy:    corev1.ServiceExternalTrafficPolicyLocal,
+			ExternalTrafficPolicy:    corev1.ServiceExternalTrafficPolicyCluster,
 			PublishNotReadyAddresses: true,
 			Selector:                 memberLabels(m),
 			Ports: []corev1.ServicePort{
@@ -322,6 +349,59 @@ func (r *MemberReconciler) ensureService(ctx context.Context, m *memberv1alpha1.
 		return nil, err
 	}
 	return &svc, nil
+}
+
+// memberPVCBacked reports whether the member runs on PVCs. The backing is
+// declarative — presence of volumeClaimTemplates in the spec, never
+// inferred from live cluster state — and immutable for the life of the
+// member: control copies the templates in at creation and keeps them.
+func memberPVCBacked(m *memberv1alpha1.Member) bool {
+	return len(m.Spec.VolumeClaimTemplates) > 0
+}
+
+// pvcName is a member's claim name for one of its claim templates:
+// <memberName>-<claimName>, the statefulset convention.
+func pvcName(m *memberv1alpha1.Member, claimName string) string {
+	return m.Spec.MemberName + "-" + claimName
+}
+
+// ensurePVCs creates one claim per volumeClaimTemplate, named
+// <memberName>-<claimName>, labelled like the member pod and owned by the
+// Member so it goes when the Member does (the cleanup finalizer also
+// deletes it explicitly). An existing claim is verified by presence only:
+// its spec is immutable once bound and its storage is the member's data,
+// so this never rewrites it — create-or-verify, never mutate. A hostPath
+// member has no templates and this is a no-op.
+func (r *MemberReconciler) ensurePVCs(ctx context.Context, m *memberv1alpha1.Member) error {
+	for i := range m.Spec.VolumeClaimTemplates {
+		tmpl := &m.Spec.VolumeClaimTemplates[i]
+		if tmpl.Spec == nil {
+			return fmt.Errorf("volume claim template %q has no spec", tmpl.Name)
+		}
+		desired := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      pvcName(m, tmpl.Name),
+				Namespace: m.Namespace,
+				Labels:    memberLabels(m),
+			},
+			Spec: *tmpl.Spec.DeepCopy(),
+		}
+		if err := controllerutil.SetControllerReference(m, desired, r.Scheme); err != nil {
+			return err
+		}
+		var existing corev1.PersistentVolumeClaim
+		err := r.Get(ctx, client.ObjectKeyFromObject(desired), &existing)
+		if apierrors.IsNotFound(err) {
+			if err := r.Create(ctx, desired); err != nil && !apierrors.IsAlreadyExists(err) {
+				return err
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // serviceNodePorts reads the assigned client and peer NodePorts.
@@ -468,10 +548,13 @@ func statusEqual(a, b memberv1alpha1.MemberStatus) bool {
 }
 
 // memberPod renders the desired member pod: bare (no workload controller),
-// pod-network, pinned to the node whose IP is the advertised address, mTLS
-// on both listeners (ADR-0003), with the standard behind-NAT listen/
-// advertise split — etcd listens on the pod ports and advertises the
-// NodePorts its Service was assigned (ADR-0030).
+// pod-network, mTLS on both listeners (ADR-0003), with the standard
+// behind-NAT listen/advertise split — etcd listens on the pod ports and
+// advertises the NodePorts its Service was assigned (ADR-0030). A hostPath
+// member is pinned to the node whose IP is the advertised address and whose
+// disk holds its data; a PVC-backed member mounts its data claim instead
+// and is left unpinned, since the claim, not the node, holds the data
+// (ADR-0032). Either way etcd's --data-dir is the in-pod memberData path.
 // dataWiped tells the one-shot join wipe whether this member's data was
 // already initialized (every pod after the first for this CR); it lands in
 // an annotation read by the init container through the downward API, never
@@ -479,17 +562,39 @@ func statusEqual(a, b memberv1alpha1.MemberStatus) bool {
 // identical for every recreation.
 func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort, peerNodePort int32) *corev1.Pod {
 	clientPort, peerPort := memberPodPorts(m)
-	dataDir := m.Spec.DataDir
-	if dataDir == "" {
-		dataDir = memberv1alpha1.DefaultDataDir(m.Spec.QuorumName, m.Spec.MemberName)
+
+	// The backing decides the data volume and the node pin, from the spec
+	// alone (ADR-0032). A PVC-backed member mounts its data claim at
+	// memberData and is free to reschedule; spec.dataDir is a host path and
+	// is ignored there (B2). A hostPath member keeps the node-local dir and
+	// the pin that keeps its data on that node.
+	dataVolume := corev1.Volume{Name: "data"}
+	var nodeSelector map[string]string
+	if memberPVCBacked(m) {
+		dataVolume.VolumeSource = corev1.VolumeSource{
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+				ClaimName: pvcName(m, dataClaimName),
+			},
+		}
+	} else {
+		dataDir := m.Spec.DataDir
+		if dataDir == "" {
+			dataDir = memberv1alpha1.DefaultDataDir(m.Spec.QuorumName, m.Spec.MemberName)
+		}
+		hostPathType := corev1.HostPathDirectoryOrCreate
+		dataVolume.VolumeSource = corev1.VolumeSource{
+			HostPath: &corev1.HostPathVolumeSource{
+				Path: dataDir,
+				Type: &hostPathType,
+			},
+		}
+		nodeSelector = map[string]string{"kubernetes.io/hostname": m.Spec.NodeName}
 	}
 
 	peers := make([]string, 0, len(m.Spec.InitialCluster))
 	for _, p := range m.Spec.InitialCluster {
 		peers = append(peers, fmt.Sprintf("%s=%s", p.Name, p.PeerURL))
 	}
-
-	hostPathType := corev1.HostPathDirectoryOrCreate
 
 	addr := m.Spec.AdvertisedAddress
 	clusterState := m.Spec.InitialClusterState
@@ -516,6 +621,14 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort, peerNod
 		fmt.Sprintf("--peer-key-file=%s/tls.key", serverCert),
 		fmt.Sprintf("--peer-trusted-ca-file=%s/ca.crt", caCertDir),
 		"--peer-client-cert-auth=true",
+		// The member Service uses externalTrafficPolicy Cluster for every
+		// backing, so kube-proxy SNATs peer connections reached through a
+		// non-hosting node and etcd's peer listener would match the client
+		// certificate's SANs against the masquerade address, failing every
+		// handshake (ADR-0032 D6). Skip only that SAN-vs-source
+		// check: the trusted CA and --peer-client-cert-auth still gate the
+		// peer listener (ADR-0003).
+		"--peer-skip-client-san-verification=true",
 	}
 
 	wiped := "true"
@@ -533,10 +646,8 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort, peerNod
 			Labels: memberLabels(m),
 		},
 		Spec: corev1.PodSpec{
-			DNSPolicy: corev1.DNSClusterFirst,
-			NodeSelector: map[string]string{
-				"kubernetes.io/hostname": m.Spec.NodeName,
-			},
+			DNSPolicy:      corev1.DNSClusterFirst,
+			NodeSelector:   nodeSelector,
 			InitContainers: joinWipeInitContainers(m.Spec.Image, clusterState),
 			Volumes: []corev1.Volume{
 				{
@@ -562,15 +673,7 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort, peerNod
 						},
 					},
 				},
-				{
-					Name: "data",
-					VolumeSource: corev1.VolumeSource{
-						HostPath: &corev1.HostPathVolumeSource{
-							Path: dataDir,
-							Type: &hostPathType,
-						},
-					},
-				},
+				dataVolume,
 			},
 			Containers: []corev1.Container{{
 				Name:    "etcd",
@@ -680,6 +783,7 @@ func (r *MemberReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&memberv1alpha1.Member{}).
 		Owns(&corev1.Pod{}).
 		Owns(&corev1.Service{}).
+		Owns(&corev1.PersistentVolumeClaim{}).
 		Named("member").
 		Complete(r)
 }
