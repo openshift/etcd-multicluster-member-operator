@@ -21,6 +21,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
@@ -64,6 +65,38 @@ func podArg(pod *corev1.Pod, flag string) string {
 		}
 	}
 	return ""
+}
+
+// podVolume returns the pod volume with the given name, or nil.
+func podVolume(pod *corev1.Pod, name string) *corev1.Volume {
+	for i := range pod.Spec.Volumes {
+		if pod.Spec.Volumes[i].Name == name {
+			return &pod.Spec.Volumes[i]
+		}
+	}
+	return nil
+}
+
+// dataClaimTemplate is the statefulset-shaped data claim an aws Dataplane
+// carries: a gp3 class, one writer, 8Gi.
+func dataClaimTemplate() memberv1alpha1.MemberVolumeClaimTemplate {
+	return memberv1alpha1.MemberVolumeClaimTemplate{
+		Name: dataClaimName,
+		Spec: &corev1.PersistentVolumeClaimSpec{
+			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			StorageClassName: new("etcd-gp3"),
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("8Gi")},
+			},
+		},
+	}
+}
+
+// fixturePVCBackedMember builds the same member, backed by a data claim.
+func fixturePVCBackedMember(clusterState string) *memberv1alpha1.Member {
+	m := fixtureMember(clusterState)
+	m.Spec.VolumeClaimTemplates = []memberv1alpha1.MemberVolumeClaimTemplate{dataClaimTemplate()}
+	return m
 }
 
 var _ = Describe("memberPod rendering", func() {
@@ -118,7 +151,7 @@ var _ = Describe("memberPod rendering", func() {
 		init := pod.Spec.InitContainers[0]
 		Expect(init.Name).To(Equal("wipe-stale-data"))
 		Expect(init.Image).To(Equal(m.Spec.Image), "the wipe must use the operand image itself")
-		Expect(init.VolumeMounts[0].Name).To(Equal("data"))
+		Expect(init.VolumeMounts[0].Name).To(Equal(dataClaimName))
 		Expect(init.Command).To(ContainElement(ContainSubstring("find")))
 		// The wipe decision arrives via the downward API, not the spec.
 		var wiped *corev1.EnvVar
@@ -151,7 +184,7 @@ var _ = Describe("memberPod rendering", func() {
 		pod := memberPod(fixtureMember("new"), true, fixtureClientNodePort, fixturePeerNodePort)
 		var path string
 		for _, v := range pod.Spec.Volumes {
-			if v.Name == "data" {
+			if v.Name == dataClaimName {
 				path = v.HostPath.Path
 			}
 		}
@@ -164,10 +197,73 @@ var _ = Describe("memberPod rendering", func() {
 		m.Spec.DataDir = "/mnt/fast/etcd"
 		pod := memberPod(m, true, fixtureClientNodePort, fixturePeerNodePort)
 		for _, v := range pod.Spec.Volumes {
-			if v.Name == "data" {
+			if v.Name == dataClaimName {
 				Expect(v.HostPath.Path).To(Equal("/mnt/fast/etcd"))
 			}
 		}
+	})
+
+	It("keeps the hostPath data volume and the hostname pin without templates", func() {
+		// Regression guard: the hostPath default is untouched by the PVC
+		// path — a member is one backing or the other, never both.
+		pod := memberPod(fixtureMember("new"), true, fixtureClientNodePort, fixturePeerNodePort)
+		data := podVolume(pod, dataClaimName)
+		Expect(data).NotTo(BeNil())
+		Expect(data.HostPath).NotTo(BeNil())
+		Expect(data.PersistentVolumeClaim).To(BeNil())
+		Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue("kubernetes.io/hostname", "dp2-worker"))
+		Expect(podArg(pod, "--data-dir")).To(Equal(memberData))
+	})
+
+	It("mounts the data claim and drops the hostPath and the node pin when templates are set", func() {
+		m := fixturePVCBackedMember("new")
+		// Even if a control operator bug left dataDir set, the claim wins:
+		// there is no host path in a PVC-backed member (B2).
+		m.Spec.DataDir = "/var/lib/kubelet/etcd-multicluster/ignored"
+
+		pod := memberPod(m, true, fixtureClientNodePort, fixturePeerNodePort)
+
+		data := podVolume(pod, dataClaimName)
+		Expect(data).NotTo(BeNil())
+		Expect(data.HostPath).To(BeNil(), "a PVC-backed member mounts no host path")
+		Expect(data.PersistentVolumeClaim).NotTo(BeNil())
+		Expect(data.PersistentVolumeClaim.ClaimName).To(Equal("cluster1-dp2-data"),
+			"claims are named <memberName>-<claimName>, the statefulset convention")
+		Expect(data.PersistentVolumeClaim.ReadOnly).To(BeFalse())
+
+		Expect(pod.Spec.NodeSelector).To(BeEmpty(),
+			"the pod must be free to reschedule; the bound PV's zone drives placement")
+
+		var mount *corev1.VolumeMount
+		for i := range pod.Spec.Containers[0].VolumeMounts {
+			if pod.Spec.Containers[0].VolumeMounts[i].Name == dataClaimName {
+				mount = &pod.Spec.Containers[0].VolumeMounts[i]
+			}
+		}
+		Expect(mount).NotTo(BeNil())
+		Expect(mount.MountPath).To(Equal(memberData))
+		Expect(podArg(pod, "--data-dir")).To(Equal(memberData),
+			"etcd's data dir is always the in-pod mount, never spec.dataDir")
+	})
+
+	It("keeps the join wipe on the in-pod data path under a PVC backing", func() {
+		// B3: the wipe init container operates on memberData, which the
+		// claim is mounted at — identical behavior under either backing.
+		m := fixturePVCBackedMember("existing")
+		pod := memberPod(m, false, fixtureClientNodePort, fixturePeerNodePort)
+		Expect(pod.Spec.InitContainers).To(HaveLen(1))
+		init := pod.Spec.InitContainers[0]
+		Expect(init.VolumeMounts).To(ContainElement(corev1.VolumeMount{Name: dataClaimName, MountPath: memberData}))
+		Expect(init.Env).To(ContainElement(corev1.EnvVar{Name: "MEMBER_DATA_DIR", Value: memberData}))
+	})
+
+	It("renders a stable and backing-specific spec hash", func() {
+		pvcHash := podTemplateHash(memberPod(fixturePVCBackedMember("new"), true, fixtureClientNodePort, fixturePeerNodePort))
+		hostHash := podTemplateHash(memberPod(fixtureMember("new"), true, fixtureClientNodePort, fixturePeerNodePort))
+		Expect(pvcHash).NotTo(BeEmpty())
+		Expect(pvcHash).NotTo(Equal(hostHash), "the backing is part of the rendered spec")
+		Expect(podTemplateHash(memberPod(fixturePVCBackedMember("new"), true, fixtureClientNodePort, fixturePeerNodePort))).
+			To(Equal(pvcHash), "rendering must be deterministic")
 	})
 
 	It("runs on ordinary workers: no control-plane toleration", func() {

@@ -56,4 +56,19 @@ var _ = Describe("memberService rendering", func() {
 		Expect(svc.Spec.Ports[0].TargetPort).To(Equal(intstr.FromInt32(12379)))
 		Expect(svc.Spec.Ports[1].TargetPort).To(Equal(intstr.FromInt32(12380)))
 	})
+
+	It("keeps Local traffic policy for a hostPath member", func() {
+		Expect(memberService(fixtureMember("new")).Spec.ExternalTrafficPolicy).
+			To(Equal(corev1.ServiceExternalTrafficPolicyLocal))
+	})
+
+	It("uses Cluster traffic policy for a PVC-backed member", func() {
+		// The member pod is unpinned, so nodeIP:nodePort must answer on any
+		// live node of the plane, not only on the pod's node.
+		svc := memberService(fixturePVCBackedMember("new"))
+		Expect(svc.Spec.ExternalTrafficPolicy).To(Equal(corev1.ServiceExternalTrafficPolicyCluster))
+		Expect(svc.Spec.PublishNotReadyAddresses).To(BeTrue(),
+			"bootstrap still needs the endpoints published before Ready")
+		Expect(svc.Spec.Type).To(Equal(corev1.ServiceTypeNodePort))
+	})
 })
