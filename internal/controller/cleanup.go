@@ -39,9 +39,11 @@ import (
 )
 
 const (
-	// dataCleanupFinalizer holds a Member until its hostPath data has been
-	// removed from the node: hostPath data outlives the pod and the CR, and
-	// stale data poisons a later member on the same node (ADR-0016/0019).
+	// dataCleanupFinalizer holds a Member until its data has been removed:
+	// hostPath data outlives the pod and the CR, and stale data poisons a
+	// later member on the same node (ADR-0016/0019). A PVC-backed member's
+	// data is its claim, so cleanup deletes the claim instead of wiping a
+	// host path.
 	dataCleanupFinalizer = "etcd-multicluster.managed.openshift.io/data-cleanup"
 
 	// cleanupTimeout bounds the wait for the cleaner pod. Cleanup is best
@@ -142,8 +144,8 @@ func ptrTo[T any](v T) *T { return &v }
 
 // finalize runs while the Member is being deleted: stop the member pod
 // (nothing may write the data dir during the wipe), wipe the data from the
-// node with a cleaner pod, then release the Member. It never recreates the
-// member pod.
+// node with a cleaner pod — or, for a PVC-backed member, delete its claims
+// — then release the Member. It never recreates the member pod.
 func (r *MemberReconciler) finalize(ctx context.Context, m *memberv1alpha1.Member) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
@@ -169,7 +171,23 @@ func (r *MemberReconciler) finalize(ctx context.Context, m *memberv1alpha1.Membe
 		return ctrl.Result{}, err
 	}
 
-	// 2. A node that no longer exists took its data with it.
+	// 2. A PVC-backed member's data is a claim, not a host path: delete the
+	// claims and release. No cleaner pod and no root — the node holds
+	// nothing of the member's, so there is nothing to look up there either.
+	// The claim's volume is reclaimed asynchronously by the storage layer,
+	// so the finalizer requests the deletes rather than waiting on them; the
+	// claims are owner-referenced, so garbage collection finishes the job if
+	// a delete is still in flight. The join wipe in the member pod is
+	// unaffected: it clears the claim through the same in-pod mount (B3).
+	if memberPVCBacked(m) {
+		if err := r.deleteMemberPVCs(ctx, m); err != nil {
+			return ctrl.Result{}, err
+		}
+		r.record(m, "Normal", "DataCleaned", "Deleted member PVCs")
+		return r.release(ctx, m)
+	}
+
+	// 3. A node that no longer exists took its data with it.
 	var node corev1.Node
 	if err := r.Get(ctx, types.NamespacedName{Name: m.Spec.NodeName}, &node); apierrors.IsNotFound(err) {
 		r.record(m, "Normal", "DataCleanupSkipped",
@@ -179,7 +197,7 @@ func (r *MemberReconciler) finalize(ctx context.Context, m *memberv1alpha1.Membe
 		return ctrl.Result{}, err
 	}
 
-	// 3. The cleaner pod.
+	// 4. The cleaner pod.
 	key := types.NamespacedName{Namespace: r.cleanupNamespace(m), Name: cleanupPodName(m)}
 	var cleaner corev1.Pod
 	err = r.Get(ctx, key, &cleaner)
@@ -223,6 +241,26 @@ func (r *MemberReconciler) deleteMemberService(ctx context.Context, m *memberv1a
 	svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: m.Namespace, Name: m.Spec.MemberName}}
 	if err := r.Delete(ctx, svc); err != nil && !apierrors.IsNotFound(err) {
 		return err
+	}
+	return nil
+}
+
+// deleteMemberPVCs requests deletion of the member's data claims. Deleting a
+// claim releases its volume through the storage class's reclaim policy; that
+// reclamation runs asynchronously (PV controller and CSI driver), so this
+// only requests it. Claims are owner-referenced to the Member, so garbage
+// collection removes any whose delete is still in flight.
+func (r *MemberReconciler) deleteMemberPVCs(ctx context.Context, m *memberv1alpha1.Member) error {
+	for i := range m.Spec.VolumeClaimTemplates {
+		pvc := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: m.Namespace,
+				Name:      pvcName(m, m.Spec.VolumeClaimTemplates[i].Name),
+			},
+		}
+		if err := r.Delete(ctx, pvc); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
 	}
 	return nil
 }
