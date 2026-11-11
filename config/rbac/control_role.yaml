@@ -1,0 +1,27 @@
+# Permissions the control operator exercises on data planes (#18,
+# ADR-0035). Bound to Group etcd-multicluster-control, which the EKS
+# access entry maps the data-plane administration role onto. The kind
+# harness binds the same ClusterRole to the quorum-control SA.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: etcd-multicluster-control
+rules:
+  - apiGroups: ["etcd-multicluster.managed.openshift.io"]
+    resources: ["members", "members/status", "members/finalizers"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["elbv2.k8s.aws"]
+    resources: ["targetgroupbindings"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
