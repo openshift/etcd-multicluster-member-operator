@@ -58,8 +58,7 @@ var _ = Describe("Member Controller", func() {
 						QuorumName:          "cluster1",
 						MemberName:          resourceName,
 						Image:               "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5",
-						NodeName:            "node-1",
-						AdvertisedAddress:   "10.0.0.1",
+						Advertisement:       memberv1alpha1.MemberAdvertisement{NodeName: "node-1", Address: "10.0.0.1"},
 						InitialClusterToken: "cluster1",
 						InitialCluster: []memberv1alpha1.MemberPeer{
 							{Name: resourceName, PeerURL: "https://10.0.0.1:12380"},

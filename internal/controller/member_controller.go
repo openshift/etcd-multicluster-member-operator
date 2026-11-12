@@ -55,6 +55,15 @@ const (
 	labelCluster = "etcd-multicluster.managed.openshift.io/cluster"
 	labelMember  = "etcd-multicluster.managed.openshift.io/member"
 
+	// zoneLabel is the well-known node label spec.zone is matched against
+	// (#8): the pod's nodeSelector carries it so the scheduler, and on
+	// Auto Mode Karpenter, place the member in its assigned zone.
+	zoneLabel = "topology.kubernetes.io/zone"
+
+	// hostnameLabel is the well-known node label a member is pinned or
+	// attracted to by its adopted node name.
+	hostnameLabel = "kubernetes.io/hostname"
+
 	// podHashAnnotation carries a hash of the rendered pod spec; any drift
 	// (image, ports, TLS refs, probes) triggers restart-in-place.
 	podHashAnnotation = "etcd-multicluster.managed.openshift.io/pod-template-hash"
@@ -66,6 +75,11 @@ const (
 	memberData = "/var/lib/etcd-member"
 	etcdBin    = "/usr/bin/etcd"
 	etcdctlBin = "/usr/bin/etcdctl"
+	shBin      = "/usr/bin/sh"
+
+	// etcdContainer is the member pod's operand container, and the $0 its
+	// gate script runs under.
+	etcdContainer = "etcd"
 
 	// dataClaimName is the claim template honored today: it is the only
 	// claim the member pod mounts. A wal claim is reserved (#15) and a
@@ -80,10 +94,25 @@ const (
 	// podTemplateHash stays stable across the join.
 	dataWipedAnnotation = "etcd-multicluster.managed.openshift.io/data-wiped"
 
-	// requeueAwaitingBootstrap bounds how long a Member waits for the
-	// control operator to project its initialCluster (the spec update
-	// also triggers a watch event; this is the safety net).
-	requeueAwaitingBootstrap = 10 * time.Second
+	// memberUIDAnnotation carries the Member's UID to the join wipe through
+	// the downward API. The wipe leaves the UID as a marker in the data dir,
+	// so a pod whose init container runs again — a node reboot recreates the
+	// pod sandbox and re-runs init containers while the annotation above
+	// still says "false" — recognises data it initialised and keeps it.
+	memberUIDAnnotation = "etcd-multicluster.managed.openshift.io/member-uid"
+
+	// wipeMarker is the file the join wipe leaves in the data dir.
+	wipeMarker = ".member-uid"
+
+	// bootstrapDir is where the pod mounts the bootstrap ConfigMap (see
+	// bootstrapConfigMap): the gate that starts etcd reads the adopted
+	// address and the address-bearing flags from it.
+	bootstrapDir = "/etc/etcd/bootstrap"
+
+	// Reasons of the PodRunning condition while the member is waiting on the
+	// control operator rather than on the pod.
+	reasonAwaitingBootstrap   = "AwaitingBootstrap"
+	reasonAwaitingReadvertise = "AwaitingReadvertise"
 )
 
 // MemberReconciler reconciles a Member object into one pod-network Pod
@@ -108,6 +137,7 @@ type MemberReconciler struct {
 // +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=members/finalizers,verbs=update
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=core,resources=configmaps,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=core,resources=nodes,verbs=get;list;watch
 // The recorder used here is client-go's EventRecorder, which writes core
@@ -116,14 +146,20 @@ type MemberReconciler struct {
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 
 // Reconcile maintains exactly one member Service, the member's data claims
-// (when it is PVC-backed) and one member Pod per Member (ADR-0030). The
-// Service is created first: leaving nodePort unset makes the plane's API
-// server assign the ports the member advertises, synchronously, and they
-// are published in status. The pod renders only after the ports are known
-// and the bootstrap configuration (spec.initialCluster) has been projected
-// by the control operator — without it etcd cannot start. Image drift is
-// resolved by delete-and-recreate (restart-in-place: identity and data
-// survive in the hostPath data dir or the data claim; ADR-0017).
+// (when it is PVC-backed), the bootstrap ConfigMap and one member Pod per
+// Member (ADR-0030, ADR-0036). The Service is created first: leaving nodePort
+// unset makes the plane's API server assign the ports the member advertises,
+// synchronously, and they are published in status.
+//
+// The pod is created as soon as the ports are known, BEFORE the member has an
+// address: the scheduler (and on Auto Mode Karpenter) places it, and the node
+// it lands on is what the control operator adopts as the advertised address
+// (status.nodeName / status.nodeIP -> spec.advertisement.nodeName / .address).
+// etcd does not start until the bootstrap ConfigMap carries an address equal
+// to the pod's own node IP (see gateScript), so the pod waits — it does not
+// crash — for the first adoption and for every re-adoption after a move.
+// Image drift is resolved by delete-and-recreate (restart-in-place: identity
+// and data survive in the hostPath data dir or the data claim; ADR-0017).
 func (r *MemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx).WithValues("member", req.NamespacedName)
 
@@ -176,31 +212,19 @@ func (r *MemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, err
 	}
 
-	// 3. No bootstrap configuration yet: the member must not start. The
-	// control operator withholds initialCluster until every member of the
-	// quorum has published its NodePorts; wait rather than error.
-	if len(member.Spec.InitialCluster) == 0 {
-		if podExists && pod.DeletionTimestamp.IsZero() {
-			if err := r.Delete(ctx, &pod); err != nil {
-				return ctrl.Result{}, err
-			}
-			log.Info("Deleted member Pod until bootstrap configuration arrives", "pod", podKey.Name)
-		}
-		r.record(&member, "Normal", "AwaitingInitialCluster",
-			"Service published; waiting for the quorum's bootstrap configuration")
-		res, err := r.updateStatus(ctx, &member, nil, clientNodePort, peerNodePort)
-		if err != nil {
-			return res, err
-		}
-		res.RequeueAfter = requeueAwaitingBootstrap
-		return res, nil
+	// 3. The bootstrap ConfigMap the pod mounts. It is empty until the
+	// control operator has adopted the member's address and projected the
+	// bootstrap list; the pod's gate then lets etcd start.
+	if err := r.ensureBootstrapConfigMap(ctx, &member, clientNodePort, peerNodePort); err != nil {
+		log.Error(err, "Failed to ensure member bootstrap ConfigMap")
+		return ctrl.Result{}, err
 	}
 
-	// 4. The member pod, pinned to its node for a hostPath member (the data
-	// dir requires it) and free to reschedule for a PVC-backed one,
-	// advertising the NodePorts the Service was assigned.
+	// 4. The member pod. A hostPath member is pinned to its adopted node (the
+	// data dir requires it), a PVC-backed one only prefers it, and neither is
+	// pinned before an address exists.
 	if !podExists {
-		desired := memberPod(&member, member.Status.PodName != "", clientNodePort, peerNodePort)
+		desired := memberPod(&member, member.Status.PodName != "", clientNodePort)
 		if err := controllerutil.SetControllerReference(&member, desired, r.Scheme); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -218,7 +242,7 @@ func (r *MemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	// Restart-in-place on any rendered-spec drift (image included): same
 	// member identity (data dir), new operand/pod. Deleting the pod is
 	// enough; the next reconcile recreates (ADR-0017).
-	desired := memberPod(&member, member.Status.PodName != "", clientNodePort, peerNodePort)
+	desired := memberPod(&member, member.Status.PodName != "", clientNodePort)
 	if pod.Annotations[podHashAnnotation] != podTemplateHash(desired) {
 		if err := r.Delete(ctx, &pod); err != nil {
 			log.Error(err, "Failed to delete member Pod for update", "pod", podKey.Name)
@@ -260,26 +284,19 @@ func memberPodPorts(m *memberv1alpha1.Member) (client, peer int32) {
 // nodePort unset, so the plane's API server assigns from its
 // --service-node-port-range.
 //
-// The traffic policy is Cluster for every member, whatever the backing
-// (ADR-0032 D6). A quorum may span Dataplanes with different
-// backings — one hostPath, another carrying a volume template — so the
-// peer path must behave identically for every member. Cluster keeps the
-// advertisement "any live node in the plane", which is required for an
-// unpinned PVC-backed member, and keeps the peer path uniform across
-// backings. Its cost is that kube-proxy SNATs peer
-// connections reached via a non-hosting node, rewriting the source to a
-// masquerade address; etcd's peer listener matches the client
-// certificate's SANs against that source, which no certificate can
-// satisfy. The member operator therefore renders
-// --peer-skip-client-san-verification for every peer listener (see
-// memberPod); CA-chain client-cert authentication (ADR-0003) still gates
-// it. Local would preserve the source but pins reachability to the pod's
-// node, which is exactly the coupling Cluster removes, so it is not used.
+// The traffic policy is Local for every member (ADR-0036, superseding the
+// Cluster policy of ADR-0032 D6). The advertised address is the IP of the
+// node the pod runs on, so the pod's own node is always the one peers and
+// clients dial and Local costs no reachability. It preserves the connection's
+// source address, which is what etcd's peer listener matches the client
+// certificate's SANs against: an inbound peer connection carries the dialing
+// member's node IP (its outbound traffic leaves through the node's SNAT), and
+// that IP is the SAN of its certificate. No SAN-verification skip is needed
+// and none is rendered.
 //
-// publishNotReadyAddresses is required for bootstrap either way: the
-// member cannot become Ready (or reach its peers) until that NodePort
-// answers, so endpoints must be published before the member is Ready
-// (ADR-0030).
+// publishNotReadyAddresses is required for bootstrap: the member cannot
+// become Ready (or reach its peers) until that NodePort answers, and a Local
+// Service publishes no endpoints for a pod that is not Ready (ADR-0030).
 func memberService(m *memberv1alpha1.Member) *corev1.Service {
 	clientPort, peerPort := memberPodPorts(m)
 	return &corev1.Service{
@@ -290,7 +307,7 @@ func memberService(m *memberv1alpha1.Member) *corev1.Service {
 		},
 		Spec: corev1.ServiceSpec{
 			Type:                     corev1.ServiceTypeNodePort,
-			ExternalTrafficPolicy:    corev1.ServiceExternalTrafficPolicyCluster,
+			ExternalTrafficPolicy:    corev1.ServiceExternalTrafficPolicyLocal,
 			PublishNotReadyAddresses: true,
 			Selector:                 memberLabels(m),
 			Ports: []corev1.ServicePort{
@@ -418,8 +435,23 @@ func serviceNodePorts(svc *corev1.Service) (client, peer int32) {
 }
 
 // podTemplateHash fingerprints the rendered pod spec for drift detection.
+//
+// The scheduling constraints derived from the adopted node (the hostPath
+// hostname pin and the PVC preferred node affinity) are left out: they only
+// take effect on a pod created after adoption, and the pod that existed
+// before adoption is already on the node being adopted. Hashing them would
+// delete and recreate every member's pod at its first adoption and at every
+// re-advertise, for nothing — the node cannot change under a running pod.
 func podTemplateHash(pod *corev1.Pod) string {
-	b, err := json.Marshal(pod.Spec)
+	spec := pod.Spec.DeepCopy()
+	delete(spec.NodeSelector, hostnameLabel)
+	if len(spec.NodeSelector) == 0 {
+		spec.NodeSelector = nil
+	}
+	if spec.Affinity != nil {
+		spec.Affinity.NodeAffinity = nil
+	}
+	b, err := json.Marshal(spec)
 	if err != nil {
 		// Marshal of a well-formed PodSpec cannot fail; fall back to a
 		// constant so drift is still detected (hash never matches).
@@ -438,7 +470,7 @@ func (r *MemberReconciler) record(m *memberv1alpha1.Member, t, reason, msg strin
 
 func podImage(pod *corev1.Pod) string {
 	for i := range pod.Spec.Containers {
-		if pod.Spec.Containers[i].Name == "etcd" {
+		if pod.Spec.Containers[i].Name == etcdContainer {
 			return pod.Spec.Containers[i].Image
 		}
 	}
@@ -460,8 +492,8 @@ func (r *MemberReconciler) updateStatus(ctx context.Context, member *memberv1alp
 	conditionStatus, reason, message := metav1.ConditionTrue, "PodRunning", "Member pod is running and ready"
 	switch {
 	case pod == nil:
-		conditionStatus, reason, message = metav1.ConditionFalse, "AwaitingInitialCluster",
-			"Waiting for the quorum's bootstrap configuration"
+		conditionStatus, reason, message = metav1.ConditionFalse, "PodStarting",
+			"Member pod is being created"
 	case pod.Status.Phase == "":
 		conditionStatus, reason, message = metav1.ConditionFalse, "PodStarting",
 			"Member pod has been created"
@@ -471,16 +503,35 @@ func (r *MemberReconciler) updateStatus(ctx context.Context, member *memberv1alp
 		conditionStatus, reason, message = metav1.ConditionFalse, "PodFailed", "Member pod failed"
 	case pod.Status.Phase == corev1.PodRunning && !podReady(pod):
 		conditionStatus, reason, message = metav1.ConditionFalse, "PodNotReady", "Member pod is running but not ready"
+		// A running pod that is not ready for want of the control operator,
+		// not of etcd: say so, so waiting is distinguishable from broken.
+		switch {
+		case !bootstrapReady(member):
+			reason, message = reasonAwaitingBootstrap,
+				"Pod is waiting for the control operator to adopt its address and project the bootstrap configuration"
+		case pod.Status.HostIP != "" && member.Spec.Advertisement.Address != pod.Status.HostIP:
+			reason, message = reasonAwaitingReadvertise, fmt.Sprintf(
+				"Pod runs on node IP %s but the member advertises %s; waiting for the control operator to re-adopt",
+				pod.Status.HostIP, member.Spec.Advertisement.Address)
+		}
 	}
 
 	status := memberv1alpha1.MemberStatus{
 		ObservedGeneration: member.Generation,
 		ClientNodePort:     clientNodePort,
 		PeerNodePort:       peerNodePort,
+		// The last observed node is kept while the pod is gone or not yet
+		// scheduled, so a recreation reads as pending, not as a new member.
+		NodeName: member.Status.NodeName,
+		NodeIP:   member.Status.NodeIP,
 	}
 	if pod != nil {
 		status.PodName = pod.Name
 		status.Image = podImage(pod)
+		if pod.Spec.NodeName != "" && pod.Status.HostIP != "" {
+			status.NodeName = pod.Spec.NodeName
+			status.NodeIP = pod.Status.HostIP
+		}
 	}
 	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
 		Type:               "PodRunning",
@@ -536,7 +587,8 @@ func (r *MemberReconciler) freshReader() client.Reader {
 
 func statusEqual(a, b memberv1alpha1.MemberStatus) bool {
 	if a.PodName != b.PodName || a.Image != b.Image || a.ObservedGeneration != b.ObservedGeneration ||
-		a.ClientNodePort != b.ClientNodePort || a.PeerNodePort != b.PeerNodePort {
+		a.ClientNodePort != b.ClientNodePort || a.PeerNodePort != b.PeerNodePort ||
+		a.NodeName != b.NodeName || a.NodeIP != b.NodeIP {
 		return false
 	}
 	ca := meta.FindStatusCondition(a.Conditions, "PodRunning")
@@ -547,34 +599,165 @@ func statusEqual(a, b memberv1alpha1.MemberStatus) bool {
 	return ca.Status == cb.Status && ca.Reason == cb.Reason
 }
 
+// bootstrapReady reports whether the member has what etcd needs to start: an
+// adopted address and the bootstrap member list. Until then the pod waits.
+func bootstrapReady(m *memberv1alpha1.Member) bool {
+	return m.Spec.Advertisement.Address != "" && len(m.Spec.InitialCluster) > 0
+}
+
+// bootstrapFlags are the etcd flags that carry the adopted address or the
+// bootstrap list, one per line. They are not container args: the pod exists
+// before they are known and they change on every re-advertise, so they travel
+// in the bootstrap ConfigMap and the gate appends them when it starts etcd.
+func bootstrapFlags(m *memberv1alpha1.Member, clientNodePort, peerNodePort int32) []string {
+	peers := make([]string, 0, len(m.Spec.InitialCluster))
+	for _, p := range m.Spec.InitialCluster {
+		peers = append(peers, fmt.Sprintf("%s=%s", p.Name, p.PeerURL))
+	}
+	clusterState := m.Spec.InitialClusterState
+	if clusterState == "" {
+		clusterState = "new" // pre-existing CRs predate the field (ADR-0019)
+	}
+	addr := m.Spec.Advertisement.Address
+	return []string{
+		fmt.Sprintf("--advertise-client-urls=https://%s:%d", addr, clientNodePort),
+		fmt.Sprintf("--initial-advertise-peer-urls=https://%s:%d", addr, peerNodePort),
+		fmt.Sprintf("--initial-cluster=%s", strings.Join(peers, ",")),
+		fmt.Sprintf("--initial-cluster-state=%s", clusterState),
+	}
+}
+
+// bootstrapConfigMapName is the member's bootstrap ConfigMap.
+func bootstrapConfigMapName(m *memberv1alpha1.Member) string {
+	return m.Spec.MemberName + "-bootstrap"
+}
+
+// bootstrapConfigMap renders the file pair the pod's gate reads: address is
+// the adopted advertised address, flags the address-bearing etcd flags. Both
+// are empty while the member has not been adopted, which keeps etcd stopped.
+func bootstrapConfigMap(m *memberv1alpha1.Member, clientNodePort, peerNodePort int32) *corev1.ConfigMap {
+	data := map[string]string{"address": "", "flags": ""}
+	if bootstrapReady(m) {
+		data["address"] = m.Spec.Advertisement.Address
+		data["flags"] = strings.Join(bootstrapFlags(m, clientNodePort, peerNodePort), "\n") + "\n"
+	}
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      bootstrapConfigMapName(m),
+			Namespace: m.Namespace,
+			Labels:    memberLabels(m),
+		},
+		Data: data,
+	}
+}
+
+// ensureBootstrapConfigMap creates or updates the bootstrap ConfigMap to the
+// member's current spec. Updating it is the whole of a re-advertise on this
+// side: the kubelet projects the new content into the running pod and the
+// gate, which holds etcd until the address matches the node, lets it start.
+func (r *MemberReconciler) ensureBootstrapConfigMap(ctx context.Context, m *memberv1alpha1.Member,
+	clientNodePort, peerNodePort int32) error {
+
+	desired := bootstrapConfigMap(m, clientNodePort, peerNodePort)
+	if err := controllerutil.SetControllerReference(m, desired, r.Scheme); err != nil {
+		return err
+	}
+	var existing corev1.ConfigMap
+	err := r.Get(ctx, client.ObjectKeyFromObject(desired), &existing)
+	if apierrors.IsNotFound(err) {
+		if err := r.Create(ctx, desired); err != nil && !apierrors.IsAlreadyExists(err) {
+			return err
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if equality.Semantic.DeepEqual(existing.Data, desired.Data) {
+		return nil
+	}
+	existing.Data = desired.Data
+	return r.Update(ctx, &existing)
+}
+
+// gateScript is what the etcd container runs. It holds etcd back until the
+// bootstrap ConfigMap carries an address equal to the pod's own node IP (the
+// downward API's status.hostIP, read when the container starts) and then
+// execs etcd with the static flags (its args) plus the address-bearing ones
+// from the file. A mismatch is not an error: it means the control operator
+// has not adopted — or re-adopted, after the pod moved or its node's IP
+// changed — the address yet, so the loop waits and logs the state once.
+// Running the same script on every container start covers first start, a
+// restarted container and a recreated pod alike. The OpenShift etcd image
+// ships sh, cat and find (the join wipe already relies on them); the script
+// adds no tool beyond them and no image to the supply chain.
+const gateScript = `dir=` + bootstrapDir + `
+last=""
+while :; do
+  want="$(cat "$dir/address" 2>/dev/null)"
+  if [ -z "$want" ] || [ ! -s "$dir/flags" ]; then
+    msg="waiting for the bootstrap configuration: the address has not been adopted yet"
+  elif [ "$want" != "$NODE_IP" ]; then
+    msg="advertised address $want is not this node's IP $NODE_IP: waiting for re-adoption"
+  else
+    break
+  fi
+  if [ "$msg" != "$last" ]; then echo "$msg"; last="$msg"; fi
+  sleep 2
+done
+while IFS= read -r flag; do
+  if [ -n "$flag" ]; then set -- "$@" "$flag"; fi
+done < "$dir/flags"
+echo "starting etcd on $want"
+exec ` + etcdBin + ` "$@"`
+
 // memberPod renders the desired member pod: bare (no workload controller),
 // pod-network, mTLS on both listeners (ADR-0003), with the standard
 // behind-NAT listen/advertise split — etcd listens on the pod ports and
-// advertises the NodePorts its Service was assigned (ADR-0030). A hostPath
-// member is pinned to the node whose IP is the advertised address and whose
-// disk holds its data; a PVC-backed member mounts its data claim instead
-// and is left unpinned, since the claim, not the node, holds the data
-// (ADR-0032). Either way etcd's --data-dir is the in-pod memberData path.
+// advertises the NodePorts its Service was assigned (ADR-0030).
+//
+// The pod does not carry the advertised address: it exists before the address
+// does (ADR-0036). etcd starts through gateScript from the bootstrap
+// ConfigMap, so the rendered spec — and podTemplateHash — is identical before
+// and after adoption and across every re-advertise.
+//
+// Scheduling follows the backing and the adoption state. A zone, when
+// assigned, is always a required node selector. After adoption a hostPath
+// member is required-pinned to its node (its data lives there); a PVC-backed
+// member only prefers it, to avoid gratuitous moves when its pod is
+// recreated, and is free to reschedule: the claim, not the node, holds the
+// data (ADR-0032). Before adoption neither is constrained by node. Every pod
+// softly prefers not to share a node with another member pod, replacing the
+// retired hard per-node cap (ADR-0030 D6).
+//
 // dataWiped tells the one-shot join wipe whether this member's data was
 // already initialized (every pod after the first for this CR); it lands in
 // an annotation read by the init container through the downward API, never
-// in the pod spec, so the rendered spec — and with it podTemplateHash — is
-// identical for every recreation.
-func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort, peerNodePort int32) *corev1.Pod {
+// in the pod spec, so the rendered spec is identical for every recreation.
+func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32) *corev1.Pod {
 	clientPort, peerPort := memberPodPorts(m)
 
-	// The backing decides the data volume and the node pin, from the spec
-	// alone (ADR-0032). A PVC-backed member mounts its data claim at
-	// memberData and is free to reschedule; spec.dataDir is a host path and
-	// is ignored there (B2). A hostPath member keeps the node-local dir and
-	// the pin that keeps its data on that node.
 	dataVolume := corev1.Volume{Name: "data"}
-	var nodeSelector map[string]string
+	nodeSelector := map[string]string{}
+	var nodeAffinity *corev1.NodeAffinity
+	if m.Spec.Zone != "" {
+		nodeSelector[zoneLabel] = m.Spec.Zone
+	}
 	if memberPVCBacked(m) {
 		dataVolume.VolumeSource = corev1.VolumeSource{
 			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
 				ClaimName: pvcName(m, dataClaimName),
 			},
+		}
+		if m.Spec.Advertisement.NodeName != "" {
+			nodeAffinity = &corev1.NodeAffinity{
+				PreferredDuringSchedulingIgnoredDuringExecution: []corev1.PreferredSchedulingTerm{{
+					Weight: 100,
+					Preference: corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{{
+						Key: hostnameLabel, Operator: corev1.NodeSelectorOpIn, Values: []string{m.Spec.Advertisement.NodeName},
+					}}},
+				}},
+			}
 		}
 	} else {
 		dataDir := m.Spec.DataDir
@@ -588,47 +771,38 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort, peerNod
 				Type: &hostPathType,
 			},
 		}
-		nodeSelector = map[string]string{"kubernetes.io/hostname": m.Spec.NodeName}
+		if m.Spec.Advertisement.NodeName != "" {
+			nodeSelector[hostnameLabel] = m.Spec.Advertisement.NodeName
+		}
+	}
+	if len(nodeSelector) == 0 {
+		nodeSelector = nil
 	}
 
-	peers := make([]string, 0, len(m.Spec.InitialCluster))
-	for _, p := range m.Spec.InitialCluster {
-		peers = append(peers, fmt.Sprintf("%s=%s", p.Name, p.PeerURL))
-	}
-
-	addr := m.Spec.AdvertisedAddress
 	clusterState := m.Spec.InitialClusterState
 	if clusterState == "" {
 		clusterState = "new" // pre-existing CRs predate the field (ADR-0019)
 	}
+	// The static flags: everything that does not name the adopted address.
 	etcdArgs := []string{
 		fmt.Sprintf("--name=%s", m.Spec.MemberName),
 		fmt.Sprintf("--data-dir=%s", memberData),
 		fmt.Sprintf("--listen-client-urls=https://0.0.0.0:%d", clientPort),
-		fmt.Sprintf("--advertise-client-urls=https://%s:%d", addr, clientNodePort),
 		fmt.Sprintf("--listen-peer-urls=https://0.0.0.0:%d", peerPort),
-		fmt.Sprintf("--initial-advertise-peer-urls=https://%s:%d", addr, peerNodePort),
-		fmt.Sprintf("--initial-cluster=%s", strings.Join(peers, ",")),
-		fmt.Sprintf("--initial-cluster-state=%s", clusterState),
 		fmt.Sprintf("--initial-cluster-token=%s", m.Spec.InitialClusterToken),
 		// etcd client mTLS (ADR-0003)
 		fmt.Sprintf("--cert-file=%s/tls.crt", serverCert),
 		fmt.Sprintf("--key-file=%s/tls.key", serverCert),
 		fmt.Sprintf("--trusted-ca-file=%s/ca.crt", caCertDir),
 		"--client-cert-auth=true",
-		// etcd peer mTLS (ADR-0003); --peer-auto-tls prohibited
+		// etcd peer mTLS (ADR-0003); --peer-auto-tls prohibited. The peer
+		// listener verifies the client certificate's SANs against the
+		// connection's source address: the Service is Local and the source
+		// is the dialing member's node IP, its certificate's SAN (ADR-0036).
 		fmt.Sprintf("--peer-cert-file=%s/tls.crt", serverCert),
 		fmt.Sprintf("--peer-key-file=%s/tls.key", serverCert),
 		fmt.Sprintf("--peer-trusted-ca-file=%s/ca.crt", caCertDir),
 		"--peer-client-cert-auth=true",
-		// The member Service uses externalTrafficPolicy Cluster for every
-		// backing, so kube-proxy SNATs peer connections reached through a
-		// non-hosting node and etcd's peer listener would match the client
-		// certificate's SANs against the masquerade address, failing every
-		// handshake (ADR-0032 D6). Skip only that SAN-vs-source
-		// check: the trusted CA and --peer-client-cert-auth still gate the
-		// peer listener (ADR-0003).
-		"--peer-skip-client-san-verification=true",
 	}
 
 	wiped := "true"
@@ -642,12 +816,14 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort, peerNod
 			Namespace: m.Namespace,
 			Annotations: map[string]string{
 				dataWipedAnnotation: wiped,
+				memberUIDAnnotation: string(m.UID),
 			},
 			Labels: memberLabels(m),
 		},
 		Spec: corev1.PodSpec{
 			DNSPolicy:      corev1.DNSClusterFirst,
 			NodeSelector:   nodeSelector,
+			Affinity:       &corev1.Affinity{NodeAffinity: nodeAffinity, PodAntiAffinity: memberAntiAffinity()},
 			InitContainers: joinWipeInitContainers(m.Spec.Image, clusterState),
 			Volumes: []corev1.Volume{
 				{
@@ -673,19 +849,29 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort, peerNod
 						},
 					},
 				},
+				{
+					Name: "bootstrap",
+					VolumeSource: corev1.VolumeSource{
+						ConfigMap: &corev1.ConfigMapVolumeSource{
+							LocalObjectReference: corev1.LocalObjectReference{Name: bootstrapConfigMapName(m)},
+						},
+					},
+				},
 				dataVolume,
 			},
 			Containers: []corev1.Container{{
-				Name:    "etcd",
+				Name:    etcdContainer,
 				Image:   m.Spec.Image,
-				Command: []string{etcdBin},
+				Command: []string{shBin, "-c", gateScript, etcdContainer},
 				Args:    etcdArgs,
 				Env: []corev1.EnvVar{
 					{Name: "ETCDCTL_API", Value: "3"},
+					nodeIPEnv(),
 				},
 				VolumeMounts: []corev1.VolumeMount{
 					{Name: "ca", MountPath: caCertDir, ReadOnly: true},
 					{Name: "server", MountPath: serverCert, ReadOnly: true},
+					{Name: "bootstrap", MountPath: bootstrapDir, ReadOnly: true},
 					{Name: "data", MountPath: memberData},
 				},
 				Resources: corev1.ResourceRequirements{
@@ -697,18 +883,15 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort, peerNod
 				ReadinessProbe: &corev1.Probe{
 					ProbeHandler: corev1.ProbeHandler{
 						Exec: &corev1.ExecAction{
-							Command: []string{
-								etcdctlBin,
-								// Probe the advertised address: the member
-								// cert covers the node IP (its SAN), which
-								// every peer and client uses — 127.0.0.1
-								// is not necessarily in the SANs.
-								fmt.Sprintf("--endpoints=https://%s:%d", addr, clientNodePort),
-								fmt.Sprintf("--cacert=%s/ca.crt", caCertDir),
-								fmt.Sprintf("--cert=%s/tls.crt", serverCert),
-								fmt.Sprintf("--key=%s/tls.key", serverCert),
-								"endpoint", "health",
-							},
+							// Probe the advertised address: the member cert
+							// covers the node IP (its SAN), which every peer
+							// and client uses — 127.0.0.1 is not necessarily
+							// in the SANs. The pod does not carry the address,
+							// so the probe reads the node IP the gate compared
+							// it with.
+							Command: []string{shBin, "-c", fmt.Sprintf(
+								`exec %s --endpoints="https://${NODE_IP}:%d" --cacert=%s/ca.crt --cert=%s/tls.crt --key=%s/tls.key endpoint health`,
+								etcdctlBin, clientNodePort, caCertDir, serverCert, serverCert)},
 						},
 					},
 					PeriodSeconds: 5,
@@ -723,6 +906,37 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort, peerNod
 	}
 }
 
+// nodeIPEnv is the pod's own node IP through the downward API: what the gate
+// compares the adopted address with and the readiness probe dials.
+func nodeIPEnv() corev1.EnvVar {
+	return corev1.EnvVar{
+		Name: "NODE_IP",
+		ValueFrom: &corev1.EnvVarSource{
+			FieldRef: &corev1.ObjectFieldSelector{FieldPath: "status.hostIP"},
+		},
+	}
+}
+
+// memberAntiAffinity is the soft spread: a member pod prefers a node that
+// hosts no other member pod, of any quorum. etcd is fsync-sensitive, so
+// spreading matters, but without node selection by the control operator a hard
+// cap cannot be enforced; the scheduler's preference (and Karpenter, which
+// honours preferred terms) is the mechanism.
+func memberAntiAffinity() *corev1.PodAntiAffinity {
+	return &corev1.PodAntiAffinity{
+		PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{{
+			Weight: 100,
+			PodAffinityTerm: corev1.PodAffinityTerm{
+				LabelSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+					Key: labelMember, Operator: metav1.LabelSelectorOpExists,
+				}}},
+				NamespaceSelector: &metav1.LabelSelector{},
+				TopologyKey:       hostnameLabel,
+			},
+		}},
+	}
+}
+
 // joinWipeInitContainers renders the one-shot stale-data wipe for
 // joining members (#16; it replaces the busybox cleaner pod the control
 // operator used to schedule on the data planes, closing that #4 shape).
@@ -732,24 +946,31 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort, peerNod
 // cluster (ADR-0019). The wipe runs as an init container of the member
 // pod on the operand image itself — the OpenShift etcd image ships sh
 // and find and runs as root — so no separate image enters the supply
-// chain. Whether the wipe fires is decided by the dataWipedAnnotation
-// through the downward API (see memberPod): only the first pod created
-// for the Member wipes; restarts, image rolls and node reboots
-// of an initialized member keep its data.
+// chain. The wipe fires only for the FIRST pod created for the Member
+// (dataWipedAnnotation, through the downward API) AND only while the data
+// dir does not carry this Member's UID marker (memberUIDAnnotation): the
+// annotation alone is fixed at pod creation, so a node reboot — which
+// recreates the sandbox and re-runs init containers of the SAME pod — would
+// wipe an initialised member. Every run, wipe or keep, leaves the marker, so
+// restarts, image rolls and node reboots of an initialised member keep its
+// data, including members that predate the marker (their later pods keep
+// and mark).
 func joinWipeInitContainers(image, clusterState string) []corev1.Container {
 	if clusterState != "existing" {
 		// Founding members bootstrap a fresh cluster onto empty data;
 		// their data dir must never be wiped.
 		return nil
 	}
-	cmd := `if [ "${MEMBER_DATA_WIPED}" = "true" ]; then` +
-		` echo "member data already initialized; keeping ${MEMBER_DATA_DIR}";` +
-		` else find "${MEMBER_DATA_DIR}" -mindepth 1 -delete` +
-		` && echo "wiped stale member data in ${MEMBER_DATA_DIR}"; fi`
+	cmd := `marker="${MEMBER_DATA_DIR}/` + wipeMarker + `"` +
+		`; if [ "${MEMBER_DATA_WIPED}" != "true" ] && [ "$(cat "${marker}" 2>/dev/null)" != "${MEMBER_UID}" ]; then` +
+		` find "${MEMBER_DATA_DIR}" -mindepth 1 -delete` +
+		` && echo "wiped stale member data in ${MEMBER_DATA_DIR}";` +
+		` else echo "member data already initialized; keeping ${MEMBER_DATA_DIR}"; fi` +
+		`; printf '%s' "${MEMBER_UID}" > "${marker}"`
 	return []corev1.Container{{
 		Name:    "wipe-stale-data",
 		Image:   image,
-		Command: []string{"/usr/bin/sh", "-ec", cmd},
+		Command: []string{shBin, "-ec", cmd},
 		Env: []corev1.EnvVar{
 			{Name: "MEMBER_DATA_DIR", Value: memberData},
 			{
@@ -757,6 +978,14 @@ func joinWipeInitContainers(image, clusterState string) []corev1.Container {
 				ValueFrom: &corev1.EnvVarSource{
 					FieldRef: &corev1.ObjectFieldSelector{
 						FieldPath: fmt.Sprintf("metadata.annotations['%s']", dataWipedAnnotation),
+					},
+				},
+			},
+			{
+				Name: "MEMBER_UID",
+				ValueFrom: &corev1.EnvVarSource{
+					FieldRef: &corev1.ObjectFieldSelector{
+						FieldPath: fmt.Sprintf("metadata.annotations['%s']", memberUIDAnnotation),
 					},
 				},
 			},
@@ -783,6 +1012,7 @@ func (r *MemberReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&memberv1alpha1.Member{}).
 		Owns(&corev1.Pod{}).
 		Owns(&corev1.Service{}).
+		Owns(&corev1.ConfigMap{}).
 		Owns(&corev1.PersistentVolumeClaim{}).
 		Named("member").
 		Complete(r)
