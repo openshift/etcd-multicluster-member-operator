@@ -1,0 +1,179 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	corev1 "k8s.io/api/core/v1"
+)
+
+const gateArgv0 = "etcd-gate"
+
+var _ = Describe("member pod before and after address adoption (ADR-0036)", func() {
+	unadopted := func() *corev1.Pod {
+		m := fixtureMember("new")
+		m.Spec.NodeName, m.Spec.AdvertisedAddress, m.Spec.InitialCluster = "", "", nil
+		return memberPod(m, false, fixtureClientNodePort)
+	}
+
+	It("renders an unpinned hostPath pod before adoption and a required pin after", func() {
+		Expect(unadopted().Spec.NodeSelector).To(BeEmpty(), "no node is known to pin to")
+		adopted := memberPod(fixtureMember("new"), false, fixtureClientNodePort)
+		Expect(adopted.Spec.NodeSelector).To(HaveKeyWithValue("kubernetes.io/hostname", "dp2-worker"),
+			"a hostPath member's data lives on the adopted node")
+		Expect(adopted.Spec.Affinity.NodeAffinity).To(BeNil(), "a hostPath pin is required, never preferred")
+	})
+
+	It("renders no node preference for a PVC member before adoption and only a preference after", func() {
+		m := fixturePVCBackedMember("new")
+		m.Spec.NodeName, m.Spec.AdvertisedAddress, m.Spec.InitialCluster = "", "", nil
+		before := memberPod(m, false, fixtureClientNodePort)
+		Expect(before.Spec.NodeSelector).To(BeEmpty())
+		Expect(before.Spec.Affinity.NodeAffinity).To(BeNil())
+
+		after := memberPod(fixturePVCBackedMember("new"), false, fixtureClientNodePort)
+		Expect(after.Spec.NodeSelector).To(BeEmpty(), "never a required pin for a PVC member")
+		terms := after.Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution
+		Expect(terms).To(HaveLen(1))
+		Expect(terms[0].Preference.MatchExpressions[0].Values).To(ConsistOf("dp2-worker"))
+	})
+
+	It("keeps the rendered hash identical across adoption and re-advertise", func() {
+		// The pod that existed before adoption is already on the adopted node,
+		// and a moved member's new pod is created with the new node: neither
+		// may make the controller delete a pod for a change it cannot apply.
+		before := podTemplateHash(unadopted())
+		adopted := fixtureMember("new")
+		Expect(podTemplateHash(memberPod(adopted, false, fixtureClientNodePort))).To(Equal(before))
+		adopted.Spec.NodeName, adopted.Spec.AdvertisedAddress = "dp2-worker-b", "10.89.0.50"
+		Expect(podTemplateHash(memberPod(adopted, false, fixtureClientNodePort))).To(Equal(before))
+
+		pvc := fixturePVCBackedMember("new")
+		pvcBefore := podTemplateHash(memberPod(pvc, false, fixtureClientNodePort))
+		pvc.Spec.NodeName, pvc.Spec.AdvertisedAddress = "dp2-worker-b", "10.89.0.50"
+		Expect(podTemplateHash(memberPod(pvc, false, fixtureClientNodePort))).To(Equal(pvcBefore))
+	})
+
+	It("still drifts the hash when the zone changes", func() {
+		m := fixtureMember("new")
+		a := podTemplateHash(memberPod(m, false, fixtureClientNodePort))
+		m.Spec.Zone = "us-east-2c"
+		Expect(podTemplateHash(memberPod(m, false, fixtureClientNodePort))).NotTo(Equal(a))
+	})
+
+	It("renders a soft anti-affinity on the member label, hostname topology, across namespaces", func() {
+		pod := memberPod(fixtureMember("new"), false, fixtureClientNodePort)
+		prefs := pod.Spec.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution
+		Expect(prefs).To(HaveLen(1))
+		Expect(pod.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution).To(BeEmpty(),
+			"a hard per-node cap is not enforceable without node selection by control")
+		term := prefs[0].PodAffinityTerm
+		Expect(term.TopologyKey).To(Equal("kubernetes.io/hostname"))
+		Expect(term.LabelSelector.MatchExpressions[0].Key).To(Equal(labelMember))
+		Expect(term.NamespaceSelector).NotTo(BeNil(), "members of every quorum count")
+	})
+
+	It("takes the node IP the gate compares from the downward API", func() {
+		var env *corev1.EnvVar
+		pod := unadopted()
+		for i := range pod.Spec.Containers[0].Env {
+			if pod.Spec.Containers[0].Env[i].Name == "NODE_IP" {
+				env = &pod.Spec.Containers[0].Env[i]
+			}
+		}
+		Expect(env).NotTo(BeNil())
+		Expect(env.ValueFrom.FieldRef.FieldPath).To(Equal("status.hostIP"))
+		Expect(pod.Spec.Containers[0].Command[2]).To(ContainSubstring(`"$want" != "$NODE_IP"`))
+	})
+
+	It("carries no member address in the pod spec", func() {
+		a := memberPod(fixtureMember("new"), false, fixtureClientNodePort)
+		for _, arg := range append(append([]string{}, a.Spec.Containers[0].Args...), a.Spec.Containers[0].Command...) {
+			Expect(arg).NotTo(ContainSubstring(fixtureAddress))
+		}
+	})
+
+	Context("the gate script", func() {
+		// The script is run for real with the paths pointed at a temp dir and
+		// etcd replaced by a stub that records its arguments.
+		var dir, out string
+
+		run := func(nodeIP string, wait time.Duration) (stdout string, exited bool) {
+			script := strings.ReplaceAll(gateScript, bootstrapDir, filepath.Join(dir, "bootstrap"))
+			script = strings.ReplaceAll(script, etcdBin, filepath.Join(dir, etcdContainer))
+			ctx, cancel := context.WithTimeout(context.Background(), wait)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "sh", "-c", script, gateArgv0, "--name=m1", "--data-dir=/d")
+			cmd.Env = append(os.Environ(), "NODE_IP="+nodeIP)
+			var buf bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &buf, &buf
+			err := cmd.Run()
+			return buf.String(), ctx.Err() == nil && err == nil
+		}
+		write := func(name, content string) {
+			Expect(os.WriteFile(filepath.Join(dir, "bootstrap", name), []byte(content), 0o600)).To(Succeed())
+		}
+
+		BeforeEach(func() {
+			dir = GinkgoT().TempDir()
+			Expect(os.Mkdir(filepath.Join(dir, "bootstrap"), 0o700)).To(Succeed())
+			out = filepath.Join(dir, "args")
+			stub := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + out + "\n"
+			Expect(os.WriteFile(filepath.Join(dir, etcdContainer), []byte(stub), 0o700)).To(Succeed())
+		})
+
+		It("waits while the address has not been adopted", func() {
+			write("address", "")
+			write("flags", "")
+			got, exited := run("10.0.0.1", 1500*time.Millisecond)
+			Expect(exited).To(BeFalse(), "etcd must not start without a bootstrap configuration")
+			Expect(got).To(ContainSubstring("has not been adopted yet"))
+			Expect(out).NotTo(BeAnExistingFile())
+		})
+
+		It("waits, without starting, while the adopted address is not the node IP", func() {
+			write("address", "10.0.0.1")
+			write("flags", "--advertise-client-urls=https://10.0.0.1:31000\n")
+			got, exited := run("10.0.0.99", 1500*time.Millisecond)
+			Expect(exited).To(BeFalse())
+			Expect(got).To(ContainSubstring("10.0.0.1 is not this node's IP 10.0.0.99: waiting for re-adoption"))
+			Expect(out).NotTo(BeAnExistingFile())
+		})
+
+		It("starts etcd with the static flags then the file's flags once the address is the node IP", func() {
+			write("address", "10.0.0.1")
+			write("flags", "--advertise-client-urls=https://10.0.0.1:31000\n--initial-cluster=a=https://10.0.0.1:31001,b=https://10.0.0.2:31001\n")
+			_, exited := run("10.0.0.1", 5*time.Second)
+			Expect(exited).To(BeTrue())
+			args, err := os.ReadFile(out)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(args)).To(Equal("--name=m1\n--data-dir=/d\n" +
+				"--advertise-client-urls=https://10.0.0.1:31000\n" +
+				"--initial-cluster=a=https://10.0.0.1:31001,b=https://10.0.0.2:31001\n"))
+		})
+	})
+})

@@ -115,7 +115,7 @@ func cleanupPod(m *memberv1alpha1.Member, namespace string) *corev1.Pod {
 		},
 		Spec: corev1.PodSpec{
 			RestartPolicy: corev1.RestartPolicyNever,
-			NodeSelector:  map[string]string{"kubernetes.io/hostname": m.Spec.NodeName},
+			NodeSelector:  map[string]string{"kubernetes.io/hostname": cleanupNode(m)},
 			Containers: []corev1.Container{{
 				Name:    "wipe",
 				Image:   m.Spec.Image,
@@ -138,6 +138,17 @@ func cleanupPod(m *memberv1alpha1.Member, namespace string) *corev1.Pod {
 			}},
 		},
 	}
+}
+
+// cleanupNode is the node holding a hostPath member's data: its adopted node,
+// else the node its pod was last observed on (a member deleted before its
+// address was adopted still had its pod scheduled, and its data directory
+// created there). Empty when the pod was never scheduled.
+func cleanupNode(m *memberv1alpha1.Member) string {
+	if m.Spec.NodeName != "" {
+		return m.Spec.NodeName
+	}
+	return m.Status.NodeName
 }
 
 func ptrTo[T any](v T) *T { return &v }
@@ -187,11 +198,17 @@ func (r *MemberReconciler) finalize(ctx context.Context, m *memberv1alpha1.Membe
 		return r.release(ctx, m)
 	}
 
-	// 3. A node that no longer exists took its data with it.
+	// 3. A member whose pod never ran has no data on any node, and a node
+	// that no longer exists took its data with it.
+	nodeName := cleanupNode(m)
+	if nodeName == "" {
+		r.record(m, "Normal", "DataCleanupSkipped", "Member was never scheduled; nothing to clean")
+		return r.release(ctx, m)
+	}
 	var node corev1.Node
-	if err := r.Get(ctx, types.NamespacedName{Name: m.Spec.NodeName}, &node); apierrors.IsNotFound(err) {
+	if err := r.Get(ctx, types.NamespacedName{Name: nodeName}, &node); apierrors.IsNotFound(err) {
 		r.record(m, "Normal", "DataCleanupSkipped",
-			fmt.Sprintf("Node %s no longer exists; nothing to clean", m.Spec.NodeName))
+			fmt.Sprintf("Node %s no longer exists; nothing to clean", nodeName))
 		return r.release(ctx, m)
 	} else if err != nil {
 		return ctrl.Result{}, err
@@ -223,7 +240,7 @@ func (r *MemberReconciler) finalize(ctx context.Context, m *memberv1alpha1.Membe
 		_ = r.Delete(ctx, &cleaner)
 		r.record(m, "Warning", "DataCleanupAbandoned",
 			fmt.Sprintf("Cleaner %s did not finish in %s; member data may remain at %s on node %s",
-				key.Name, cleanupTimeout, memberDataDirOf(m), m.Spec.NodeName))
+				key.Name, cleanupTimeout, memberDataDirOf(m), nodeName))
 		log.Info("Member data cleanup abandoned", "pod", key, "phase", cleaner.Status.Phase)
 		return r.release(ctx, m)
 	case cleaner.Status.Phase == corev1.PodFailed:

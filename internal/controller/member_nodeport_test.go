@@ -35,10 +35,13 @@ import (
 )
 
 // newNodePortMember builds a valid Member for the Service/pod envtest cases.
-func newNodePortMember(name string, withInitialCluster bool) *memberv1alpha1.Member {
+// An unadopted member has no node, address or bootstrap list yet: the shape
+// control projects before the pod is scheduled.
+func newNodePortMember(name string, adopted bool) *memberv1alpha1.Member {
 	initial := []memberv1alpha1.MemberPeer{{Name: name, PeerURL: "https://10.89.0.4:31876"}}
-	if !withInitialCluster {
-		initial = nil
+	node, addr := "np-node", fixtureAddress
+	if !adopted {
+		initial, node, addr = nil, "", ""
 	}
 	return &memberv1alpha1.Member{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
@@ -46,8 +49,8 @@ func newNodePortMember(name string, withInitialCluster bool) *memberv1alpha1.Mem
 			QuorumName:          "np",
 			MemberName:          name,
 			Image:               "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5",
-			NodeName:            "np-node",
-			AdvertisedAddress:   "10.89.0.4",
+			NodeName:            node,
+			AdvertisedAddress:   addr,
 			InitialClusterToken: "np",
 			InitialClusterState: "new",
 			InitialCluster:      initial,
@@ -106,7 +109,27 @@ var _ = Describe("Member NodePort Services", func() {
 		_ = k8sClient.Delete(ctx, pod)
 	}
 
-	It("creates the Service, publishes its NodePorts, and advertises them from the pod", func() {
+	getConfigMap := func(m *memberv1alpha1.Member) (*corev1.ConfigMap, error) {
+		var cm corev1.ConfigMap
+		err := k8sClient.Get(ctx, types.NamespacedName{Namespace: m.Namespace, Name: bootstrapConfigMapName(m)}, &cm)
+		return &cm, err
+	}
+	// schedule stands in for the scheduler and kubelet, which envtest lacks:
+	// it binds the pod to the node and reports the node IP as the pod's hostIP.
+	schedule := func(m *memberv1alpha1.Member, node, hostIP string) {
+		pod, err := getPod(m)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.SubResource("binding").Create(ctx, pod, &corev1.Binding{
+			ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: pod.Namespace},
+			Target:     corev1.ObjectReference{Kind: "Node", Name: node},
+		})).To(Succeed())
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}, pod)).To(Succeed())
+		pod.Status.Phase = corev1.PodRunning
+		pod.Status.HostIP = hostIP
+		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+	}
+
+	It("creates the Service, publishes its NodePorts, and advertises them through the bootstrap file", func() {
 		m := newNodePortMember("np-start", true)
 		Expect(k8sClient.Create(ctx, m)).To(Succeed())
 		DeferCleanup(func() { cleanup(m) })
@@ -118,6 +141,7 @@ var _ = Describe("Member NodePort Services", func() {
 		clientNP, peerNP := serviceNodePortsOf(svc)
 		Expect(clientNP).NotTo(BeZero(), "the API server assigns nodePort synchronously")
 		Expect(peerNP).NotTo(BeZero())
+		Expect(svc.Spec.ExternalTrafficPolicy).To(Equal(corev1.ServiceExternalTrafficPolicyLocal))
 
 		live := getMember(m)
 		Expect(live.Status.ClientNodePort).To(Equal(clientNP))
@@ -126,40 +150,93 @@ var _ = Describe("Member NodePort Services", func() {
 		pod, err := getPod(m)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(pod.Spec.HostNetwork).To(BeFalse())
-		Expect(podArg(pod, "--advertise-client-urls")).To(Equal(fmt.Sprintf("https://10.89.0.4:%d", clientNP)))
-		Expect(podArg(pod, "--initial-advertise-peer-urls")).To(Equal(fmt.Sprintf("https://10.89.0.4:%d", peerNP)))
+
+		cm, err := getConfigMap(m)
+		Expect(err).NotTo(HaveOccurred(), "the pod mounts the bootstrap ConfigMap, so it exists first")
+		Expect(cm.Data["address"]).To(Equal(fixtureAddress))
+		Expect(cm.Data["flags"]).To(ContainSubstring(fmt.Sprintf("--advertise-client-urls=https://10.89.0.4:%d\n", clientNP)))
+		Expect(cm.Data["flags"]).To(ContainSubstring(fmt.Sprintf("--initial-advertise-peer-urls=https://10.89.0.4:%d\n", peerNP)))
+		Expect(cm.Data["flags"]).To(ContainSubstring("--initial-cluster-state=new\n"))
 	})
 
-	It("withholds the pod until the bootstrap configuration is projected", func() {
+	It("creates the pod before the address is adopted and keeps etcd stopped", func() {
 		m := newNodePortMember("np-gate", false)
 		Expect(k8sClient.Create(ctx, m)).To(Succeed())
 		DeferCleanup(func() { cleanup(m) })
 
-		res := reconcileOnce(m)
-		Expect(res.RequeueAfter).To(BeNumerically(">", 0))
+		reconcileOnce(m)
 		svc, err := getService(m)
-		Expect(err).NotTo(HaveOccurred(), "the Service is still created while the pod waits")
+		Expect(err).NotTo(HaveOccurred())
 		clientNP, _ := serviceNodePortsOf(svc)
 		Expect(clientNP).NotTo(BeZero())
 
-		By("not starting a pod without initialCluster")
-		_, err = getPod(m)
-		Expect(err).To(HaveOccurred())
+		By("creating an unpinned pod with no address to start from")
+		pod, err := getPod(m)
+		Expect(err).NotTo(HaveOccurred(), "the pod exists from Member creation: scheduling it is what makes a node appear")
+		Expect(pod.Spec.NodeSelector).NotTo(HaveKey("kubernetes.io/hostname"))
+		Expect(pod.Spec.Affinity.NodeAffinity).To(BeNil())
+		cm, err := getConfigMap(m)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(cm.Data["address"]).To(BeEmpty(), "an empty file is what holds the gate shut")
+		Expect(cm.Data["flags"]).To(BeEmpty())
+		podUID := pod.UID
+
+		By("reporting the scheduled pod's node and IP")
+		schedule(m, "np-node-a", "10.89.0.9")
+		reconcileOnce(m)
 		live := getMember(m)
-		Expect(live.Status.ClientNodePort).To(Equal(clientNP))
+		Expect(live.Status.NodeName).To(Equal("np-node-a"))
+		Expect(live.Status.NodeIP).To(Equal("10.89.0.9"))
 		cond := meta.FindStatusCondition(live.Status.Conditions, "PodRunning")
 		Expect(cond).NotTo(BeNil())
 		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
-		Expect(cond.Reason).To(Equal("AwaitingInitialCluster"))
+		Expect(cond.Reason).To(Equal(reasonAwaitingBootstrap))
 
-		By("starting the pod once initialCluster arrives")
+		By("opening the gate once the address is adopted, without recreating the pod")
+		live.Spec.NodeName, live.Spec.AdvertisedAddress = "np-node-a", "10.89.0.9"
 		live.Spec.InitialCluster = []memberv1alpha1.MemberPeer{
-			{Name: m.Name, PeerURL: fmt.Sprintf("https://10.89.0.4:%d", live.Status.PeerNodePort)},
+			{Name: m.Name, PeerURL: fmt.Sprintf("https://10.89.0.9:%d", live.Status.PeerNodePort)},
 		}
 		Expect(k8sClient.Update(ctx, live)).To(Succeed())
 		reconcileOnce(m)
-		_, err = getPod(m)
+		cm, err = getConfigMap(m)
 		Expect(err).NotTo(HaveOccurred())
+		Expect(cm.Data["address"]).To(Equal("10.89.0.9"))
+		pod, err = getPod(m)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pod.UID).To(Equal(podUID), "adoption must not recreate the pod it adopts the node of")
+	})
+
+	It("re-advertises a moved member by rewriting the bootstrap file, not the pod", func() {
+		m := newNodePortMember("np-move", true)
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		DeferCleanup(func() { cleanup(m) })
+		reconcileOnce(m)
+		schedule(m, "np-node", fixtureAddress)
+		reconcileOnce(m)
+		pod, err := getPod(m)
+		Expect(err).NotTo(HaveOccurred())
+		podUID := pod.UID
+
+		By("a node IP change leaves the pod waiting for re-adoption")
+		pod.Status.HostIP = "10.89.0.77"
+		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+		reconcileOnce(m)
+		live := getMember(m)
+		Expect(live.Status.NodeIP).To(Equal("10.89.0.77"))
+		Expect(meta.FindStatusCondition(live.Status.Conditions, "PodRunning").Reason).To(Equal(reasonAwaitingReadvertise))
+
+		By("control re-adopts the new address")
+		live.Spec.AdvertisedAddress = "10.89.0.77"
+		Expect(k8sClient.Update(ctx, live)).To(Succeed())
+		reconcileOnce(m)
+		cm, err := getConfigMap(m)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(cm.Data["address"]).To(Equal("10.89.0.77"))
+		Expect(cm.Data["flags"]).To(ContainSubstring("https://10.89.0.77:"))
+		pod, err = getPod(m)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pod.UID).To(Equal(podUID))
 	})
 
 	It("adopts an existing Service without reassigning its NodePorts", func() {
@@ -212,5 +289,30 @@ var _ = Describe("Member NodePort Services", func() {
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
+	})
+})
+
+var _ = Describe("Member address adoption fields", func() {
+	ctx := context.Background()
+
+	It("admits an unadopted member and rejects a half-adopted one", func() {
+		m := newNodePortMember("adopt-none", false)
+		Expect(k8sClient.Create(ctx, m)).To(Succeed(), "no node, no address: the shape control projects first")
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, m) })
+
+		half := newNodePortMember("adopt-half", false)
+		half.Spec.AdvertisedAddress = fixtureAddress
+		err := k8sClient.Create(ctx, half)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("must be set together"))
+	})
+
+	It("finds a never-adopted member's data on the node its pod was last seen on", func() {
+		m := newNodePortMember("adopt-clean", false)
+		Expect(cleanupNode(m)).To(BeEmpty(), "never scheduled: nothing to clean")
+		m.Status.NodeName = "seen-node"
+		Expect(cleanupNode(m)).To(Equal("seen-node"))
+		m.Spec.NodeName = "adopted-node"
+		Expect(cleanupNode(m)).To(Equal("adopted-node"))
 	})
 })
