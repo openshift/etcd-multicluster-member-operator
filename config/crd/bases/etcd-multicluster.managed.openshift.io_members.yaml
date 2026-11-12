@@ -56,22 +56,53 @@ spec:
           spec:
             description: spec defines the desired state of Member
             properties:
-              advertisedAddress:
+              advertisement:
                 description: |-
-                  advertisedAddress is the node IP the member serves on, in IPv4 or
-                  IPv6 textual form. It must equal the IP of the node the member pod
-                  runs on: etcd does not start until it does, and the pod waits for the
-                  control operator to re-adopt a changed address. When omitted, the
-                  member's address has not been adopted yet and etcd does not start. It
-                  must not be empty and must be at most 45 characters (the longest
-                  possible IP address representation).
+                  advertisement is the address the member serves on and the node that
+                  address belongs to: the control operator's agreed decision, as opposed to
+                  status.nodeName and status.nodeIP, which are the data-plane operator's
+                  observation of where the member pod was scheduled. When omitted, the
+                  member has not been adopted yet: the pod exists, unpinned, and etcd does
+                  not start. Once set it may be replaced as a whole when the member is
+                  re-advertised, never removed.
 
-                  The control operator adopts the address from status.nodeIP, issues the
-                  serving certificate for it and projects it here (ADR-0036 in the design
-                  repository).
-                maxLength: 45
-                minLength: 1
-                type: string
+                  The control operator writes it only after the serving certificate covers
+                  the address and etcd's member list carries the peer URL (MemberAdd when a
+                  member joins, MemberUpdate when it re-advertises). The spec and the status
+                  differ exactly while a pod is pending adoption or has moved, and that
+                  difference is what holds etcd back: the pod's gate starts etcd only when
+                  advertisement.address equals the IP of the node the pod runs on. The same
+                  split as pod.spec.nodeName (a binding decided by another controller)
+                  against pod.status.hostIP (an observation); ADR-0036 in the design
+                  repository.
+                properties:
+                  address:
+                    description: |-
+                      address is the node IP the member serves on, in IPv4 or IPv6 textual
+                      form. It must equal the IP of the node the member pod runs on: etcd
+                      does not start until it does, and the pod waits for the control operator
+                      to re-adopt a changed address. The serving certificate covers it as an IP
+                      SAN and etcd's member list carries the peer URL built from it. It must
+                      not be empty and must be at most 45 characters (the longest possible IP
+                      address representation).
+                    maxLength: 45
+                    minLength: 1
+                    type: string
+                  nodeName:
+                    description: |-
+                      nodeName is the node that address belongs to: the node the member pod was
+                      scheduled to when the control operator adopted its address. A hostPath
+                      member's pod is pinned to it (its data lives there) and its stale-data
+                      cleaning runs there; a PVC-backed member only prefers it. It moves only
+                      when the member is re-advertised. It must not be empty and must be at
+                      most 253 characters.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                required:
+                - address
+                - nodeName
+                type: object
               clientPort:
                 default: 2379
                 description: |-
@@ -178,22 +209,6 @@ spec:
                   memberName is the etcd member name (--name) and the member pod's
                   name. It must not be empty and must be at most 63 characters.
                 maxLength: 63
-                minLength: 1
-                type: string
-              nodeName:
-                description: |-
-                  nodeName is the node whose IP the member advertises: the node the
-                  member pod was scheduled to when the control operator adopted its
-                  address. Once set, a hostPath member's pod is pinned to it (its data
-                  lives there); a PVC-backed member only prefers it. It is written by the
-                  control operator after the pod is scheduled and moves only when the
-                  member is re-advertised. When omitted, the member's address has not
-                  been adopted yet: the pod is created unpinned and etcd does not start.
-                  It must not be empty and must be at most 253 characters.
-
-                  The address is adopted from the scheduled pod, never chosen in
-                  advance (ADR-0036 in the design repository).
-                maxLength: 253
                 minLength: 1
                 type: string
               peerPort:
@@ -508,9 +523,6 @@ spec:
             - quorumName
             - tls
             type: object
-            x-kubernetes-validations:
-            - message: nodeName and advertisedAddress must be set together
-              rule: has(self.nodeName) == has(self.advertisedAddress)
           status:
             description: status defines the observed state of Member
             minProperties: 1
@@ -604,7 +616,7 @@ spec:
                 description: |-
                   nodeIP is the IP of the node in nodeName as the pod reports it
                   (status.hostIP), in IPv4 or IPv6 textual form: the address the
-                  control operator adopts as spec.advertisedAddress. When omitted, no
+                  control operator adopts as spec.advertisement.address. When omitted, no
                   pod has been scheduled yet. It must not be empty and must be at most
                   45 characters.
                 maxLength: 45

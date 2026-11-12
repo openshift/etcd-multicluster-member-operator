@@ -29,6 +29,8 @@ import (
 	. "github.com/onsi/gomega"
 
 	corev1 "k8s.io/api/core/v1"
+
+	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
 const (
@@ -39,7 +41,7 @@ const (
 var _ = Describe("member pod before and after address adoption (ADR-0036)", func() {
 	unadopted := func() *corev1.Pod {
 		m := fixtureMember("new")
-		m.Spec.NodeName, m.Spec.AdvertisedAddress, m.Spec.InitialCluster = "", "", nil
+		m.Spec.Advertisement, m.Spec.InitialCluster = memberv1alpha1.MemberAdvertisement{}, nil
 		return memberPod(m, false, fixtureClientNodePort)
 	}
 
@@ -53,7 +55,7 @@ var _ = Describe("member pod before and after address adoption (ADR-0036)", func
 
 	It("renders no node preference for a PVC member before adoption and only a preference after", func() {
 		m := fixturePVCBackedMember("new")
-		m.Spec.NodeName, m.Spec.AdvertisedAddress, m.Spec.InitialCluster = "", "", nil
+		m.Spec.Advertisement, m.Spec.InitialCluster = memberv1alpha1.MemberAdvertisement{}, nil
 		before := memberPod(m, false, fixtureClientNodePort)
 		Expect(before.Spec.NodeSelector).To(BeEmpty())
 		Expect(before.Spec.Affinity.NodeAffinity).To(BeNil())
@@ -72,12 +74,12 @@ var _ = Describe("member pod before and after address adoption (ADR-0036)", func
 		before := podTemplateHash(unadopted())
 		adopted := fixtureMember("new")
 		Expect(podTemplateHash(memberPod(adopted, false, fixtureClientNodePort))).To(Equal(before))
-		adopted.Spec.NodeName, adopted.Spec.AdvertisedAddress = "dp2-worker-b", "10.89.0.50"
+		adopted.Spec.Advertisement = memberv1alpha1.MemberAdvertisement{NodeName: "dp2-worker-b", Address: "10.89.0.50"}
 		Expect(podTemplateHash(memberPod(adopted, false, fixtureClientNodePort))).To(Equal(before))
 
 		pvc := fixturePVCBackedMember("new")
 		pvcBefore := podTemplateHash(memberPod(pvc, false, fixtureClientNodePort))
-		pvc.Spec.NodeName, pvc.Spec.AdvertisedAddress = "dp2-worker-b", "10.89.0.50"
+		pvc.Spec.Advertisement = memberv1alpha1.MemberAdvertisement{NodeName: "dp2-worker-b", Address: "10.89.0.50"}
 		Expect(podTemplateHash(memberPod(pvc, false, fixtureClientNodePort))).To(Equal(pvcBefore))
 	})
 

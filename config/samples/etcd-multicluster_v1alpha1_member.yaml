@@ -15,8 +15,9 @@ spec:
   # Digest-pinned OKD origin-etcd (etcd 3.6.16); the tag->digest map
   # lives in harness/lib.sh (#16).
   image: quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5
-  nodeName: dp1-control-plane
-  advertisedAddress: 10.89.0.3   # dp1 node IP on the kind network
+  advertisement:
+    nodeName: dp1-control-plane
+    address: 10.89.0.3   # dp1 node IP on the kind network
   initialClusterToken: cluster1
   initialCluster:
     - name: cluster1-dp1

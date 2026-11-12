@@ -57,7 +57,7 @@ var _ = Describe("member data cleanup rendering", func() {
 		m := fixtureMember("new")
 		pod := cleanupPod(m, "etcd-multicluster-member-operator")
 		Expect(pod.Namespace).To(Equal("etcd-multicluster-member-operator"))
-		Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue("kubernetes.io/hostname", m.Spec.NodeName))
+		Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue("kubernetes.io/hostname", m.Spec.Advertisement.NodeName))
 		Expect(pod.Spec.Containers[0].Image).To(Equal(m.Spec.Image))
 		Expect(pod.Spec.RestartPolicy).To(Equal(corev1.RestartPolicyNever))
 		Expect(cleanupPodName(m)).To(Equal(cleanupPodName(m)))
@@ -68,7 +68,7 @@ var _ = Describe("Member deletion", func() {
 	ctx := context.Background()
 	newMember := func(name, node string) *memberv1alpha1.Member {
 		m := fixtureMember("new")
-		m.Name, m.Namespace, m.Spec.MemberName, m.Spec.NodeName = name, "default", name, node
+		m.Name, m.Namespace, m.Spec.MemberName, m.Spec.Advertisement.NodeName = name, "default", name, node
 		m.ResourceVersion = ""
 		Expect(k8sClient.Create(ctx, m)).To(Succeed())
 		return m

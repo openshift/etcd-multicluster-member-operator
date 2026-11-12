@@ -39,9 +39,9 @@ import (
 // control projects before the pod is scheduled.
 func newNodePortMember(name string, adopted bool) *memberv1alpha1.Member {
 	initial := []memberv1alpha1.MemberPeer{{Name: name, PeerURL: "https://10.89.0.4:31876"}}
-	node, addr := "np-node", fixtureAddress
+	advertisement := memberv1alpha1.MemberAdvertisement{NodeName: "np-node", Address: fixtureAddress}
 	if !adopted {
-		initial, node, addr = nil, "", ""
+		initial, advertisement = nil, memberv1alpha1.MemberAdvertisement{}
 	}
 	return &memberv1alpha1.Member{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
@@ -49,8 +49,7 @@ func newNodePortMember(name string, adopted bool) *memberv1alpha1.Member {
 			QuorumName:          "np",
 			MemberName:          name,
 			Image:               "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5",
-			NodeName:            node,
-			AdvertisedAddress:   addr,
+			Advertisement:       advertisement,
 			InitialClusterToken: "np",
 			InitialClusterState: "new",
 			InitialCluster:      initial,
@@ -193,7 +192,7 @@ var _ = Describe("Member NodePort Services", func() {
 		Expect(cond.Reason).To(Equal(reasonAwaitingBootstrap))
 
 		By("opening the gate once the address is adopted, without recreating the pod")
-		live.Spec.NodeName, live.Spec.AdvertisedAddress = "np-node-a", "10.89.0.9"
+		live.Spec.Advertisement = memberv1alpha1.MemberAdvertisement{NodeName: "np-node-a", Address: "10.89.0.9"}
 		live.Spec.InitialCluster = []memberv1alpha1.MemberPeer{
 			{Name: m.Name, PeerURL: fmt.Sprintf("https://10.89.0.9:%d", live.Status.PeerNodePort)},
 		}
@@ -227,7 +226,7 @@ var _ = Describe("Member NodePort Services", func() {
 		Expect(meta.FindStatusCondition(live.Status.Conditions, "PodRunning").Reason).To(Equal(reasonAwaitingReadvertise))
 
 		By("control re-adopts the new address")
-		live.Spec.AdvertisedAddress = "10.89.0.77"
+		live.Spec.Advertisement.Address = "10.89.0.77"
 		Expect(k8sClient.Update(ctx, live)).To(Succeed())
 		reconcileOnce(m)
 		cm, err := getConfigMap(m)
@@ -297,14 +296,20 @@ var _ = Describe("Member address adoption fields", func() {
 
 	It("admits an unadopted member and rejects a half-adopted one", func() {
 		m := newNodePortMember("adopt-none", false)
-		Expect(k8sClient.Create(ctx, m)).To(Succeed(), "no node, no address: the shape control projects first")
+		Expect(k8sClient.Create(ctx, m)).To(Succeed(), "no advertisement: the shape control projects first")
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, m) })
 
-		half := newNodePortMember("adopt-half", false)
-		half.Spec.AdvertisedAddress = fixtureAddress
-		err := k8sClient.Create(ctx, half)
+		addressOnly := newNodePortMember("adopt-half-a", false)
+		addressOnly.Spec.Advertisement = memberv1alpha1.MemberAdvertisement{Address: fixtureAddress}
+		err := k8sClient.Create(ctx, addressOnly)
 		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring("must be set together"))
+		Expect(err.Error()).To(ContainSubstring("spec.advertisement.nodeName"))
+
+		nodeOnly := newNodePortMember("adopt-half-n", false)
+		nodeOnly.Spec.Advertisement = memberv1alpha1.MemberAdvertisement{NodeName: "np-node"}
+		err = k8sClient.Create(ctx, nodeOnly)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("spec.advertisement.address"))
 	})
 
 	It("finds a never-adopted member's data on the node its pod was last seen on", func() {
@@ -312,7 +317,7 @@ var _ = Describe("Member address adoption fields", func() {
 		Expect(cleanupNode(m)).To(BeEmpty(), "never scheduled: nothing to clean")
 		m.Status.NodeName = "seen-node"
 		Expect(cleanupNode(m)).To(Equal("seen-node"))
-		m.Spec.NodeName = "adopted-node"
+		m.Spec.Advertisement.NodeName = "adopted-node"
 		Expect(cleanupNode(m)).To(Equal("adopted-node"))
 	})
 })

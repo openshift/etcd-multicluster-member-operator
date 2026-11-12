@@ -41,8 +41,7 @@ func fixtureMember(clusterState string) *memberv1alpha1.Member {
 			QuorumName:          "cluster1",
 			MemberName:          "cluster1-dp2",
 			Image:               "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5",
-			NodeName:            "dp2-worker",
-			AdvertisedAddress:   fixtureAddress,
+			Advertisement:       memberv1alpha1.MemberAdvertisement{NodeName: "dp2-worker", Address: fixtureAddress},
 			InitialClusterToken: "cluster1",
 			InitialClusterState: clusterState,
 			InitialCluster: []memberv1alpha1.MemberPeer{
@@ -323,7 +322,7 @@ var _ = Describe("memberPod rendering", func() {
 			m.Spec.Zone = zone
 			pod := memberPod(m, true, fixtureClientNodePort)
 			Expect(pod.Spec.NodeSelector).To(Equal(map[string]string{
-				"kubernetes.io/hostname":      m.Spec.NodeName,
+				"kubernetes.io/hostname":      m.Spec.Advertisement.NodeName,
 				"topology.kubernetes.io/zone": zone,
 			}))
 		})
@@ -331,7 +330,7 @@ var _ = Describe("memberPod rendering", func() {
 		It("pins a hostPath member by hostname alone without a zone", func() {
 			m := fixtureMember("new")
 			pod := memberPod(m, true, fixtureClientNodePort)
-			Expect(pod.Spec.NodeSelector).To(Equal(map[string]string{"kubernetes.io/hostname": m.Spec.NodeName}))
+			Expect(pod.Spec.NodeSelector).To(Equal(map[string]string{"kubernetes.io/hostname": m.Spec.Advertisement.NodeName}))
 		})
 	})
 

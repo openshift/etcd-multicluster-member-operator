@@ -145,8 +145,8 @@ func cleanupPod(m *memberv1alpha1.Member, namespace string) *corev1.Pod {
 // address was adopted still had its pod scheduled, and its data directory
 // created there). Empty when the pod was never scheduled.
 func cleanupNode(m *memberv1alpha1.Member) string {
-	if m.Spec.NodeName != "" {
-		return m.Spec.NodeName
+	if m.Spec.Advertisement.NodeName != "" {
+		return m.Spec.Advertisement.NodeName
 	}
 	return m.Status.NodeName
 }

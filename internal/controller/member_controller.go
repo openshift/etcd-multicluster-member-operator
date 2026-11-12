@@ -154,7 +154,7 @@ type MemberReconciler struct {
 // The pod is created as soon as the ports are known, BEFORE the member has an
 // address: the scheduler (and on Auto Mode Karpenter) places it, and the node
 // it lands on is what the control operator adopts as the advertised address
-// (status.nodeName / status.nodeIP -> spec.nodeName / spec.advertisedAddress).
+// (status.nodeName / status.nodeIP -> spec.advertisement.nodeName / .address).
 // etcd does not start until the bootstrap ConfigMap carries an address equal
 // to the pod's own node IP (see gateScript), so the pod waits — it does not
 // crash — for the first adoption and for every re-adoption after a move.
@@ -509,10 +509,10 @@ func (r *MemberReconciler) updateStatus(ctx context.Context, member *memberv1alp
 		case !bootstrapReady(member):
 			reason, message = reasonAwaitingBootstrap,
 				"Pod is waiting for the control operator to adopt its address and project the bootstrap configuration"
-		case pod.Status.HostIP != "" && member.Spec.AdvertisedAddress != pod.Status.HostIP:
+		case pod.Status.HostIP != "" && member.Spec.Advertisement.Address != pod.Status.HostIP:
 			reason, message = reasonAwaitingReadvertise, fmt.Sprintf(
 				"Pod runs on node IP %s but the member advertises %s; waiting for the control operator to re-adopt",
-				pod.Status.HostIP, member.Spec.AdvertisedAddress)
+				pod.Status.HostIP, member.Spec.Advertisement.Address)
 		}
 	}
 
@@ -602,7 +602,7 @@ func statusEqual(a, b memberv1alpha1.MemberStatus) bool {
 // bootstrapReady reports whether the member has what etcd needs to start: an
 // adopted address and the bootstrap member list. Until then the pod waits.
 func bootstrapReady(m *memberv1alpha1.Member) bool {
-	return m.Spec.AdvertisedAddress != "" && len(m.Spec.InitialCluster) > 0
+	return m.Spec.Advertisement.Address != "" && len(m.Spec.InitialCluster) > 0
 }
 
 // bootstrapFlags are the etcd flags that carry the adopted address or the
@@ -618,7 +618,7 @@ func bootstrapFlags(m *memberv1alpha1.Member, clientNodePort, peerNodePort int32
 	if clusterState == "" {
 		clusterState = "new" // pre-existing CRs predate the field (ADR-0019)
 	}
-	addr := m.Spec.AdvertisedAddress
+	addr := m.Spec.Advertisement.Address
 	return []string{
 		fmt.Sprintf("--advertise-client-urls=https://%s:%d", addr, clientNodePort),
 		fmt.Sprintf("--initial-advertise-peer-urls=https://%s:%d", addr, peerNodePort),
@@ -638,7 +638,7 @@ func bootstrapConfigMapName(m *memberv1alpha1.Member) string {
 func bootstrapConfigMap(m *memberv1alpha1.Member, clientNodePort, peerNodePort int32) *corev1.ConfigMap {
 	data := map[string]string{"address": "", "flags": ""}
 	if bootstrapReady(m) {
-		data["address"] = m.Spec.AdvertisedAddress
+		data["address"] = m.Spec.Advertisement.Address
 		data["flags"] = strings.Join(bootstrapFlags(m, clientNodePort, peerNodePort), "\n") + "\n"
 	}
 	return &corev1.ConfigMap{
@@ -749,12 +749,12 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32) *
 				ClaimName: pvcName(m, dataClaimName),
 			},
 		}
-		if m.Spec.NodeName != "" {
+		if m.Spec.Advertisement.NodeName != "" {
 			nodeAffinity = &corev1.NodeAffinity{
 				PreferredDuringSchedulingIgnoredDuringExecution: []corev1.PreferredSchedulingTerm{{
 					Weight: 100,
 					Preference: corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{{
-						Key: hostnameLabel, Operator: corev1.NodeSelectorOpIn, Values: []string{m.Spec.NodeName},
+						Key: hostnameLabel, Operator: corev1.NodeSelectorOpIn, Values: []string{m.Spec.Advertisement.NodeName},
 					}}},
 				}},
 			}
@@ -771,8 +771,8 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32) *
 				Type: &hostPathType,
 			},
 		}
-		if m.Spec.NodeName != "" {
-			nodeSelector[hostnameLabel] = m.Spec.NodeName
+		if m.Spec.Advertisement.NodeName != "" {
+			nodeSelector[hostnameLabel] = m.Spec.Advertisement.NodeName
 		}
 	}
 	if len(nodeSelector) == 0 {
