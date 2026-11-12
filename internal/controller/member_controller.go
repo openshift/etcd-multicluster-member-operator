@@ -94,6 +94,16 @@ const (
 	// podTemplateHash stays stable across the join.
 	dataWipedAnnotation = "etcd-multicluster.managed.openshift.io/data-wiped"
 
+	// memberUIDAnnotation carries the Member's UID to the join wipe through
+	// the downward API. The wipe leaves the UID as a marker in the data dir,
+	// so a pod whose init container runs again — a node reboot recreates the
+	// pod sandbox and re-runs init containers while the annotation above
+	// still says "false" — recognises data it initialised and keeps it.
+	memberUIDAnnotation = "etcd-multicluster.managed.openshift.io/member-uid"
+
+	// wipeMarker is the file the join wipe leaves in the data dir.
+	wipeMarker = ".member-uid"
+
 	// bootstrapDir is where the pod mounts the bootstrap ConfigMap (see
 	// bootstrapConfigMap): the gate that starts etcd reads the adopted
 	// address and the address-bearing flags from it.
@@ -806,6 +816,7 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32) *
 			Namespace: m.Namespace,
 			Annotations: map[string]string{
 				dataWipedAnnotation: wiped,
+				memberUIDAnnotation: string(m.UID),
 			},
 			Labels: memberLabels(m),
 		},
@@ -935,20 +946,27 @@ func memberAntiAffinity() *corev1.PodAntiAffinity {
 // cluster (ADR-0019). The wipe runs as an init container of the member
 // pod on the operand image itself — the OpenShift etcd image ships sh
 // and find and runs as root — so no separate image enters the supply
-// chain. Whether the wipe fires is decided by the dataWipedAnnotation
-// through the downward API (see memberPod): only the first pod created
-// for the Member wipes; restarts, image rolls and node reboots
-// of an initialized member keep its data.
+// chain. The wipe fires only for the FIRST pod created for the Member
+// (dataWipedAnnotation, through the downward API) AND only while the data
+// dir does not carry this Member's UID marker (memberUIDAnnotation): the
+// annotation alone is fixed at pod creation, so a node reboot — which
+// recreates the sandbox and re-runs init containers of the SAME pod — would
+// wipe an initialised member. Every run, wipe or keep, leaves the marker, so
+// restarts, image rolls and node reboots of an initialised member keep its
+// data, including members that predate the marker (their later pods keep
+// and mark).
 func joinWipeInitContainers(image, clusterState string) []corev1.Container {
 	if clusterState != "existing" {
 		// Founding members bootstrap a fresh cluster onto empty data;
 		// their data dir must never be wiped.
 		return nil
 	}
-	cmd := `if [ "${MEMBER_DATA_WIPED}" = "true" ]; then` +
-		` echo "member data already initialized; keeping ${MEMBER_DATA_DIR}";` +
-		` else find "${MEMBER_DATA_DIR}" -mindepth 1 -delete` +
-		` && echo "wiped stale member data in ${MEMBER_DATA_DIR}"; fi`
+	cmd := `marker="${MEMBER_DATA_DIR}/` + wipeMarker + `"` +
+		`; if [ "${MEMBER_DATA_WIPED}" != "true" ] && [ "$(cat "${marker}" 2>/dev/null)" != "${MEMBER_UID}" ]; then` +
+		` find "${MEMBER_DATA_DIR}" -mindepth 1 -delete` +
+		` && echo "wiped stale member data in ${MEMBER_DATA_DIR}";` +
+		` else echo "member data already initialized; keeping ${MEMBER_DATA_DIR}"; fi` +
+		`; printf '%s' "${MEMBER_UID}" > "${marker}"`
 	return []corev1.Container{{
 		Name:    "wipe-stale-data",
 		Image:   image,
@@ -960,6 +978,14 @@ func joinWipeInitContainers(image, clusterState string) []corev1.Container {
 				ValueFrom: &corev1.EnvVarSource{
 					FieldRef: &corev1.ObjectFieldSelector{
 						FieldPath: fmt.Sprintf("metadata.annotations['%s']", dataWipedAnnotation),
+					},
+				},
+			},
+			{
+				Name: "MEMBER_UID",
+				ValueFrom: &corev1.EnvVarSource{
+					FieldRef: &corev1.ObjectFieldSelector{
+						FieldPath: fmt.Sprintf("metadata.annotations['%s']", memberUIDAnnotation),
 					},
 				},
 			},

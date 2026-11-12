@@ -36,7 +36,7 @@ const (
 // fixtureMember builds a minimal Member for pod rendering.
 func fixtureMember(clusterState string) *memberv1alpha1.Member {
 	return &memberv1alpha1.Member{
-		ObjectMeta: metav1.ObjectMeta{Name: "cluster1-dp2", Namespace: "cluster1"},
+		ObjectMeta: metav1.ObjectMeta{Name: "cluster1-dp2", Namespace: "cluster1", UID: "uid-cluster1-dp2"},
 		Spec: memberv1alpha1.MemberSpec{
 			QuorumName:          "cluster1",
 			MemberName:          "cluster1-dp2",

@@ -31,7 +31,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
-const gateArgv0 = "etcd-gate"
+const (
+	gateArgv0     = "etcd-gate"
+	stateExisting = "existing"
+)
 
 var _ = Describe("member pod before and after address adoption (ADR-0036)", func() {
 	unadopted := func() *corev1.Pod {
@@ -175,5 +178,73 @@ var _ = Describe("member pod before and after address adoption (ADR-0036)", func
 				"--advertise-client-urls=https://10.0.0.1:31000\n" +
 				"--initial-cluster=a=https://10.0.0.1:31001,b=https://10.0.0.2:31001\n"))
 		})
+	})
+})
+
+var _ = Describe("join wipe of an initialised member (ADR-0036)", func() {
+	// The init container's script is run for real against a temp data dir.
+	const memberUID = "uid-1"
+
+	var dir string
+
+	wipe := func(wiped, uid string) string {
+		init := joinWipeInitContainers("img", stateExisting)[0]
+		script := strings.ReplaceAll(init.Command[2], "${MEMBER_DATA_DIR}", dir)
+		cmd := exec.Command("sh", "-ec", script)
+		cmd.Env = append(os.Environ(), "MEMBER_DATA_WIPED="+wiped, "MEMBER_UID="+uid)
+		out, err := cmd.CombinedOutput()
+		Expect(err).NotTo(HaveOccurred(), string(out))
+		return string(out)
+	}
+	seed := func() {
+		Expect(os.MkdirAll(filepath.Join(dir, "member", "snap"), 0o700)).To(Succeed())
+		Expect(os.WriteFile(filepath.Join(dir, "member", "snap", "db"), []byte("x"), 0o600)).To(Succeed())
+	}
+
+	BeforeEach(func() { dir = GinkgoT().TempDir() })
+
+	It("wipes stale data on the first pod of a Member and marks the dir", func() {
+		seed()
+		Expect(wipe("false", memberUID)).To(ContainSubstring("wiped stale member data"))
+		Expect(filepath.Join(dir, "member")).NotTo(BeADirectory())
+		marker, err := os.ReadFile(filepath.Join(dir, wipeMarker))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(marker)).To(Equal(memberUID))
+	})
+
+	It("keeps the data when the same first pod's init container runs again after a node reboot", func() {
+		wipe("false", memberUID)
+		seed() // etcd initialised the member after the wipe
+		Expect(wipe("false", memberUID)).To(ContainSubstring("keeping"))
+		Expect(filepath.Join(dir, "member", "snap", "db")).To(BeARegularFile())
+	})
+
+	It("keeps the data of a later pod and marks a member that predates the marker", func() {
+		seed()
+		Expect(wipe("true", memberUID)).To(ContainSubstring("keeping"))
+		Expect(filepath.Join(dir, "member", "snap", "db")).To(BeARegularFile())
+		Expect(filepath.Join(dir, wipeMarker)).To(BeARegularFile())
+		Expect(wipe("false", memberUID)).To(ContainSubstring("keeping"), "marked now, so a reboot of that pod keeps it too")
+	})
+
+	It("wipes data marked by another membership of the same name", func() {
+		wipe("false", "uid-old")
+		seed()
+		Expect(wipe("false", memberUID)).To(ContainSubstring("wiped stale member data"))
+		Expect(filepath.Join(dir, "member")).NotTo(BeADirectory())
+	})
+
+	It("hands the UID to the init container through the downward API", func() {
+		init := joinWipeInitContainers("img", stateExisting)[0]
+		var env *corev1.EnvVar
+		for i := range init.Env {
+			if init.Env[i].Name == "MEMBER_UID" {
+				env = &init.Env[i]
+			}
+		}
+		Expect(env).NotTo(BeNil())
+		Expect(env.ValueFrom.FieldRef.FieldPath).To(ContainSubstring(memberUIDAnnotation))
+		pod := memberPod(fixtureMember(stateExisting), false, fixtureClientNodePort)
+		Expect(pod.Annotations[memberUIDAnnotation]).To(Equal("uid-cluster1-dp2"))
 	})
 })
