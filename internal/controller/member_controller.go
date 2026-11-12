@@ -55,6 +55,11 @@ const (
 	labelCluster = "etcd-multicluster.managed.openshift.io/cluster"
 	labelMember  = "etcd-multicluster.managed.openshift.io/member"
 
+	// zoneLabel is the well-known node label spec.zone is matched against
+	// (#8): the pod's nodeSelector carries it so the scheduler, and on
+	// Auto Mode Karpenter, place the member in its assigned zone.
+	zoneLabel = "topology.kubernetes.io/zone"
+
 	// podHashAnnotation carries a hash of the rendered pod spec; any drift
 	// (image, ports, TLS refs, probes) triggers restart-in-place.
 	podHashAnnotation = "etcd-multicluster.managed.openshift.io/pod-template-hash"
@@ -576,6 +581,9 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort, peerNod
 				ClaimName: pvcName(m, dataClaimName),
 			},
 		}
+		if m.Spec.Zone != "" {
+			nodeSelector = map[string]string{zoneLabel: m.Spec.Zone}
+		}
 	} else {
 		dataDir := m.Spec.DataDir
 		if dataDir == "" {
@@ -589,6 +597,9 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort, peerNod
 			},
 		}
 		nodeSelector = map[string]string{"kubernetes.io/hostname": m.Spec.NodeName}
+		if m.Spec.Zone != "" {
+			nodeSelector[zoneLabel] = m.Spec.Zone
+		}
 	}
 
 	peers := make([]string, 0, len(m.Spec.InitialCluster))

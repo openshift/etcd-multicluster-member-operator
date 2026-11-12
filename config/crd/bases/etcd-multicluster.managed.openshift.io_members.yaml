@@ -472,6 +472,17 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              zone:
+                description: |-
+                  zone is the availability zone (topology.kubernetes.io/zone label value,
+                  e.g. us-east-2a) the member pod is constrained to. It is set once at
+                  member creation by the control operator under the clusterZone failure
+                  domain policy and is immutable for the member's life; zone changes roll
+                  out through member replacement. When omitted the pod is unconstrained
+                  by zone. It must be at most 253 characters.
+                maxLength: 253
+                minLength: 1
+                type: string
             required:
             - advertisedAddress
             - image

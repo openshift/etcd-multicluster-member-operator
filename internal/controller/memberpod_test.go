@@ -277,6 +277,44 @@ var _ = Describe("memberPod rendering", func() {
 			To(Equal(pvcHash), "rendering must be deterministic")
 	})
 
+	Context("with spec.zone (#8)", func() {
+		const zone = "us-east-2b"
+
+		It("constrains a PVC-backed member to the zone and does not pin a node", func() {
+			m := fixturePVCBackedMember("new")
+			m.Spec.Zone = zone
+			pod := memberPod(m, true, fixtureClientNodePort, fixturePeerNodePort)
+			Expect(pod.Spec.NodeSelector).To(Equal(map[string]string{"topology.kubernetes.io/zone": zone}))
+			Expect(pod.Spec.NodeSelector).NotTo(HaveKey("kubernetes.io/hostname"))
+		})
+
+		It("renders a PVC-backed member without a zone exactly as before", func() {
+			m := fixturePVCBackedMember("new")
+			unzoned := memberPod(m, true, fixtureClientNodePort, fixturePeerNodePort)
+			Expect(unzoned.Spec.NodeSelector).To(BeNil(), "no zone, no selector: the pre-#8 render")
+			m.Spec.Zone = zone
+			zoned := memberPod(m, true, fixtureClientNodePort, fixturePeerNodePort)
+			Expect(podTemplateHash(zoned)).NotTo(Equal(podTemplateHash(unzoned)),
+				"the zone is part of the rendered spec; it rolls out through replacement")
+		})
+
+		It("adds the zone next to the hostname pin on a hostPath member", func() {
+			m := fixtureMember("new")
+			m.Spec.Zone = zone
+			pod := memberPod(m, true, fixtureClientNodePort, fixturePeerNodePort)
+			Expect(pod.Spec.NodeSelector).To(Equal(map[string]string{
+				"kubernetes.io/hostname":      m.Spec.NodeName,
+				"topology.kubernetes.io/zone": zone,
+			}))
+		})
+
+		It("pins a hostPath member by hostname alone without a zone", func() {
+			m := fixtureMember("new")
+			pod := memberPod(m, true, fixtureClientNodePort, fixturePeerNodePort)
+			Expect(pod.Spec.NodeSelector).To(Equal(map[string]string{"kubernetes.io/hostname": m.Spec.NodeName}))
+		})
+	})
+
 	It("runs on ordinary workers: no control-plane toleration", func() {
 		pod := memberPod(fixtureMember("new"), true, fixtureClientNodePort, fixturePeerNodePort)
 		Expect(pod.Spec.Tolerations).To(BeEmpty())
