@@ -185,8 +185,8 @@ func (w *WebhookCerts) LeafNotAfter() time.Time {
 // re-patch is an idempotent no-op in the normal case.
 func (w *WebhookCerts) Start(ctx context.Context) error {
 	log := logf.FromContext(ctx)
-	if err := w.PatchCABundle(ctx); err != nil {
-		return fmt.Errorf("patching webhook CA bundle: %w", err)
+	if err := w.patchCABundleWithRetry(ctx); err != nil {
+		return err
 	}
 	log.Info("Patched webhook CA bundle", "configuration", webhookConfigName)
 
@@ -215,13 +215,19 @@ func (w *WebhookCerts) Start(ctx context.Context) error {
 }
 
 // PatchCABundle writes the CA certificate into every webhook's caBundle
-// of the operator's ValidatingWebhookConfiguration. The write is skipped
-// when the bundle already matches, so it is safe to call repeatedly.
+// of the operator's ValidatingWebhookConfiguration. The write is a merge
+// patch of the object as read, with only the caBundle changed — the verb
+// the manager's ClusterRole grants (get;patch), not update — and it is
+// skipped when the bundle already matches, so it is safe to call
+// repeatedly. The webhooks list is atomic in the API, so the patch
+// carries the list as read; with one webhook and one writer that is the
+// narrowest write available without server-side apply.
 func (w *WebhookCerts) PatchCABundle(ctx context.Context) error {
 	config := &admissionregistrationv1.ValidatingWebhookConfiguration{}
 	if err := w.reader.Get(ctx, client.ObjectKey{Name: webhookConfigName}, config); err != nil {
 		return fmt.Errorf("reading ValidatingWebhookConfiguration: %w", err)
 	}
+	base := config.DeepCopy()
 	changed := false
 	for i := range config.Webhooks {
 		if !bytes.Equal(config.Webhooks[i].ClientConfig.CABundle, w.caBundle) {
@@ -232,7 +238,44 @@ func (w *WebhookCerts) PatchCABundle(ctx context.Context) error {
 	if !changed {
 		return nil
 	}
-	return w.reader.Update(ctx, config)
+	return w.reader.Patch(ctx, config, client.MergeFrom(base))
+}
+
+// The startup patch retry window: long enough to ride out a transient
+// API error, short enough that a mis-permissioned operator fails
+// visibly instead of crashlooping forever.
+const (
+	caBundlePatchWindow = 30 * time.Second
+	caBundleRetryDelay  = time.Second
+)
+
+// patchCABundleWithRetry patches the caBundle with bounded exponential
+// backoff: a transient API error at startup must not crashloop the
+// operator, but a persistent one stays fatal — with failurePolicy Fail
+// and an empty caBundle every Member write is rejected fail-closed, and
+// an operator that pretended to serve would hide that. The terminal
+// error names the object, the verb and the RBAC rule to check, because
+// a verb/permission mismatch is the failure that presents this way.
+func (w *WebhookCerts) patchCABundleWithRetry(ctx context.Context) error {
+	log := logf.FromContext(ctx)
+	deadline := time.Now().Add(caBundlePatchWindow)
+	delay := caBundleRetryDelay
+	for {
+		err := w.PatchCABundle(ctx)
+		if err == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("patching caBundle of ValidatingWebhookConfiguration %q (verb: patch): %w; check the manager ClusterRole grants get;patch on validatingwebhookconfigurations", webhookConfigName, err)
+		}
+		log.Error(err, "Failed to patch the webhook CA bundle, will retry", "delay", delay.String())
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+		delay *= 2
+	}
 }
 
 // issue mints a fresh CA and leaf, replacing the Secret's content.
