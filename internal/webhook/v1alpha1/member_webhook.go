@@ -49,7 +49,13 @@ func SetupMemberWebhookWithManager(mgr ctrl.Manager) error {
 		Complete()
 }
 
-// +kubebuilder:webhook:path=/validate-etcd-multicluster-managed-openshift-io-v1alpha1-member,mutating=false,failurePolicy=fail,sideEffects=None,groups=etcd-multicluster.managed.openshift.io,resources=members,verbs=create;update,versions=v1alpha1,name=vmember-v1alpha1.kb.io,admissionReviewVersions=v1
+// The webhook fails closed (failurePolicy Fail) but excludes the
+// operator's own namespace: a broken webhook must never block the
+// namespace its own bookkeeping — including the certificate Secret —
+// lives in. The marker's patch sets that namespaceSelector; the
+// namespace is the kustomize overlay's, after the namePrefix.
+//
+// +kubebuilder:webhook:path=/validate-etcd-multicluster-managed-openshift-io-v1alpha1-member,mutating=false,failurePolicy=fail,sideEffects=None,groups=etcd-multicluster.managed.openshift.io,resources=members,verbs=create;update,versions=v1alpha1,name=vmember-v1alpha1.kb.io,admissionReviewVersions=v1,timeoutSeconds=10,patch=`{"namespaceSelector":{"matchExpressions":[{"key":"kubernetes.io/metadata.name","operator":"NotIn","values":["etcd-multicluster-member-operator"]}]}}`
 
 // MemberCustomValidator validates Member resources on the data plane they
 // live on: the projection contract (namespace is the quorum, name is the
