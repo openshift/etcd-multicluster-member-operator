@@ -1,0 +1,144 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package v1alpha1
+
+import (
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
+)
+
+// operatorNamespace is the namespace the kustomize overlay deploys the
+// operator into — the one the webhook's namespaceSelector excludes.
+const operatorNamespace = "etcd-multicluster-member-operator"
+
+// admissionMember clones the live fixture under a fresh name so every
+// spec owns its own object through the real API server.
+func admissionMember(name string) *memberv1alpha1.Member {
+	m := liveMember()
+	m.ResourceVersion = ""
+	m.UID = ""
+	m.Generation = 0
+	m.Name = name
+	m.Spec.MemberName = name
+	m.Spec.TLS.CertSecretName = name + "-tls"
+	m.Spec.DataDir = "/var/lib/kubelet/etcd-multicluster/cluster1/" + name
+	return m
+}
+
+var _ = Describe("Member admission webhook", func() {
+	BeforeEach(func() {
+		// the quorum namespace Members are projected into
+		err := k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: fixtureQuorum}})
+		if apierrors.IsAlreadyExists(err) {
+			return
+		}
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	It("admits a valid projected Member", func() {
+		m := admissionMember("cluster1-valid")
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+	})
+
+	It("rejects an image mutation", func() {
+		m := admissionMember("cluster1-image")
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		m.Spec.Image = "quay.io/openshift/origin-etcd@sha256:deadbeef"
+		err := k8sClient.Update(ctx, m)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("spec.image"))
+		Expect(err.Error()).To(ContainSubstring(msgImmutable))
+	})
+
+	It("rejects a dataDir mutation", func() {
+		m := admissionMember("cluster1-datadir")
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		m.Spec.DataDir = "/var/lib/kubelet/etcd-multicluster/cluster1/elsewhere"
+		err := k8sClient.Update(ctx, m)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("spec.dataDir"))
+		Expect(err.Error()).To(ContainSubstring(msgImmutable))
+	})
+
+	It("rejects clearing a set advertisement", func() {
+		m := admissionMember("cluster1-advclear")
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		m.Spec.Advertisement = memberv1alpha1.MemberAdvertisement{}
+		err := k8sClient.Update(ctx, m)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("spec.advertisement"))
+		Expect(err.Error()).To(ContainSubstring("never cleared"))
+	})
+
+	It("admits a re-advertise with a new address and nodeName", func() {
+		m := admissionMember("cluster1-readv")
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		m.Spec.Advertisement = memberv1alpha1.MemberAdvertisement{Address: fixtureReadvertiseAddress, NodeName: fixtureReadvertiseNode}
+		Expect(k8sClient.Update(ctx, m)).To(Succeed())
+	})
+
+	It("admits an initialCluster rewrite (bootstrap completion)", func() {
+		m := admissionMember("cluster1-bootstrap")
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		m.Spec.InitialCluster = append(m.Spec.InitialCluster,
+			memberv1alpha1.MemberPeer{Name: "cluster1-dp2", PeerURL: "https://10.89.1.220:32611"})
+		m.Spec.InitialClusterState = "existing"
+		Expect(k8sClient.Update(ctx, m)).To(Succeed())
+	})
+
+	It("admits delete", func() {
+		m := admissionMember("cluster1-delete")
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, m)).To(Succeed())
+	})
+
+	It("defaults the ports before the webhook sees them", func() {
+		// The create rule requires non-zero ports; this spec proves the
+		// API server fills the CRD defaults (2379/2380) before the
+		// webhook runs, so the rule never sees a zero.
+		m := admissionMember("cluster1-ports")
+		m.Spec.ClientPort, m.Spec.PeerPort = 0, 0
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		fetched := &memberv1alpha1.Member{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(m), fetched)).To(Succeed())
+		Expect(fetched.Spec.ClientPort).To(Equal(int32(2379)))
+		Expect(fetched.Spec.PeerPort).To(Equal(int32(2380)))
+	})
+
+	It("does not fire in the operator's own namespace", func() {
+		// The namespaceSelector on the generated configuration excludes
+		// the operator's namespace, so a broken webhook can never block
+		// the namespace its own bookkeeping lives in. A Member that
+		// violates the projection contract (namespace is not the quorum)
+		// is therefore admitted there — through the real API server, not
+		// by asserting on the manifest.
+		err := k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: operatorNamespace}})
+		if !apierrors.IsAlreadyExists(err) {
+			Expect(err).NotTo(HaveOccurred())
+		}
+		m := admissionMember("cluster1-self")
+		m.Namespace = operatorNamespace
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+	})
+})

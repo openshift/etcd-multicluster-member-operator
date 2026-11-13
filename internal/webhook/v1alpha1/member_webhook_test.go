@@ -37,6 +37,10 @@ const (
 	// IP the member serves on and the node that IP belongs to.
 	fixtureAddress = "10.89.1.219"
 	fixtureNode    = "dp1-control-plane"
+	// fixtureReadvertiseAddress and fixtureReadvertiseNode are the
+	// replacement advertisement the re-advertise cases write.
+	fixtureReadvertiseAddress = "10.89.1.220"
+	fixtureReadvertiseNode    = "dp1-worker"
 	// fixtureImage is the digest-pinned operand image the live Member
 	// carries (digest completed from the truncated live dump).
 	fixtureImage = "quay.io/openshift/origin-etcd@sha256:8e2ec597604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5"
@@ -191,7 +195,7 @@ func TestValidateUpdate(t *testing.T) {
 	t.Run("advertisement", func(t *testing.T) {
 		t.Run("accepts a re-advertise with a new address and nodeName", func(t *testing.T) {
 			oldM, newM := liveMember(), liveMember()
-			newM.Spec.Advertisement = memberv1alpha1.MemberAdvertisement{Address: "10.89.1.220", NodeName: "dp1-worker"}
+			newM.Spec.Advertisement = memberv1alpha1.MemberAdvertisement{Address: fixtureReadvertiseAddress, NodeName: fixtureReadvertiseNode}
 			if _, err := validator.ValidateUpdate(ctx, oldM, newM); err != nil {
 				t.Errorf("expected a re-advertise to be admitted, got %v", err)
 			}
