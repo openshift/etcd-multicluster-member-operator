@@ -19,6 +19,7 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"flag"
 	"os"
@@ -31,7 +32,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
@@ -41,6 +44,7 @@ import (
 	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/internal/controller"
 	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/internal/fips"
+	webhookv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/internal/webhook/v1alpha1"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -125,11 +129,34 @@ func main() {
 		tlsOpts = append(tlsOpts, disableHTTP2)
 	}
 
+	// The operator's own namespace: the member-data cleaner pods and the
+	// webhook's certificate Secret live here.
+	podNamespace, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
+	if err != nil {
+		setupLog.Error(err, "Failed to read the operator namespace")
+		os.Exit(1)
+	}
+	operatorNamespace := strings.TrimSpace(string(podNamespace))
+
 	// Initial webhook TLS options
 	webhookTLSOpts := tlsOpts
 	webhookServerOptions := webhook.Options{
 		TLSOpts: webhookTLSOpts,
 		Port:    webhookPort,
+	}
+
+	// The Member admission webhook serves with certificates the operator
+	// manages itself (#41; no cert-manager on the planes, ADR-0018). The
+	// certificate must exist before the webhook server accepts handshakes,
+	// hence before the manager starts. webhookPort < 0 is the documented
+	// escape hatch: no certificate management, no caBundle patching and no
+	// validator registration at all.
+	cfg := ctrl.GetConfigOrDie()
+	certs := ensureWebhookCerts(webhookPort, operatorNamespace, cfg)
+	if certs != nil {
+		webhookServerOptions.TLSOpts = append(webhookServerOptions.TLSOpts, func(c *tls.Config) {
+			c.GetCertificate = certs.GetCertificate
+		})
 	}
 
 	if len(webhookCertPath) > 0 {
@@ -177,7 +204,7 @@ func main() {
 		metricsServerOptions.KeyName = metricsCertKey
 	}
 
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:                 scheme,
 		Metrics:                metricsServerOptions,
 		WebhookServer:          webhookServer,
@@ -201,22 +228,29 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Member-data cleaner pods run in the operator's own namespace.
-	podNamespace, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
-	if err != nil {
-		setupLog.Error(err, "Failed to read the operator namespace")
-		os.Exit(1)
-	}
-
 	if err := (&controller.MemberReconciler{
 		Client:           mgr.GetClient(),
 		Scheme:           mgr.GetScheme(),
-		CleanupNamespace: strings.TrimSpace(string(podNamespace)),
+		CleanupNamespace: operatorNamespace,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "member")
 		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder
+
+	// The admission rules are enforced on the plane itself (#41); the
+	// certificate lifecycle (caBundle patch at start, hourly rotation
+	// check) runs as a manager runnable.
+	if certs != nil {
+		if err := webhookv1alpha1.SetupMemberWebhookWithManager(mgr); err != nil {
+			setupLog.Error(err, "Failed to create webhook", "webhook", "Member")
+			os.Exit(1)
+		}
+		if err := mgr.Add(certs); err != nil {
+			setupLog.Error(err, "Failed to add the webhook certificate runnable")
+			os.Exit(1)
+		}
+	}
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		setupLog.Error(err, "Failed to set up health check")
@@ -232,4 +266,30 @@ func main() {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}
+}
+
+// ensureWebhookCerts loads or mints the Member webhook's serving
+// certificate before the manager starts. It returns nil when the webhook
+// is disabled (webhookPort < 0), skipping certificate management and with
+// it the caBundle patching and validator registration in main. The client
+// it builds talks to the API server directly: the certificate is ensured
+// and patched before the manager's caches exist, and the rotation
+// runnable writes outside them.
+func ensureWebhookCerts(webhookPort int, operatorNamespace string, cfg *rest.Config) *webhookv1alpha1.WebhookCerts {
+	if webhookPort < 0 {
+		return nil
+	}
+	certClient, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		setupLog.Error(err, "Failed to build the webhook certificate client")
+		os.Exit(1)
+	}
+	certs := webhookv1alpha1.NewWebhookCerts(operatorNamespace, certClient)
+	if err := certs.Ensure(context.Background()); err != nil {
+		setupLog.Error(err, "Failed to ensure the webhook serving certificate")
+		os.Exit(1)
+	}
+	setupLog.Info("Webhook serving certificate ready",
+		"notAfter", certs.LeafNotAfter(), "caReused", certs.CAReused())
+	return certs
 }
