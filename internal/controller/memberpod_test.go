@@ -31,22 +31,29 @@ const (
 	fixtureClientNodePort = 31234
 	fixturePeerNodePort   = 31876
 	fixtureAddress        = "10.89.0.4"
+	// fixtureImage is the pinned origin-etcd digest the fixtures carry; the
+	// value is irrelevant to rendering assertions, its presence is not.
+	fixtureImage = "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5"
+	// fixtureQuorum is the quorum name the fixtures belong to.
+	fixtureQuorum = "cluster1"
+	// fixtureMemberName is the member name the fixtures carry.
+	fixtureMemberName = "cluster1-dp2"
 )
 
 // fixtureMember builds a minimal Member for pod rendering.
 func fixtureMember(clusterState string) *memberv1alpha1.Member {
 	return &memberv1alpha1.Member{
-		ObjectMeta: metav1.ObjectMeta{Name: "cluster1-dp2", Namespace: "cluster1", UID: "uid-cluster1-dp2"},
+		ObjectMeta: metav1.ObjectMeta{Name: fixtureMemberName, Namespace: fixtureQuorum, UID: "uid-cluster1-dp2"},
 		Spec: memberv1alpha1.MemberSpec{
-			QuorumName:          "cluster1",
-			MemberName:          "cluster1-dp2",
-			Image:               "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5",
+			QuorumName:          fixtureQuorum,
+			MemberName:          fixtureMemberName,
+			Image:               fixtureImage,
 			Advertisement:       memberv1alpha1.MemberAdvertisement{NodeName: "dp2-worker", Address: fixtureAddress},
-			InitialClusterToken: "cluster1",
+			InitialClusterToken: fixtureQuorum,
 			InitialClusterState: clusterState,
 			InitialCluster: []memberv1alpha1.MemberPeer{
 				{Name: "cluster1-dp1", PeerURL: "https://10.89.0.3:31876"},
-				{Name: "cluster1-dp2", PeerURL: "https://10.89.0.4:31876"},
+				{Name: fixtureMemberName, PeerURL: "https://10.89.0.4:31876"},
 			},
 			TLS: memberv1alpha1.MemberTLS{CASecretName: "cluster1-ca", CertSecretName: "cluster1-dp2-tls"},
 		},
@@ -117,7 +124,7 @@ var _ = Describe("memberPod rendering", func() {
 		cmd := pod.Spec.Containers[0].Command
 		Expect(cmd[0]).To(Equal("/usr/bin/sh"), "etcd starts through the bootstrap gate")
 		Expect(cmd[2]).To(ContainSubstring("exec /usr/bin/etcd "))
-		probe := pod.Spec.Containers[0].ReadinessProbe.ProbeHandler.Exec.Command
+		probe := pod.Spec.Containers[0].ReadinessProbe.Exec.Command
 		Expect(probe[2]).To(ContainSubstring("exec /usr/bin/etcdctl"))
 	})
 
@@ -149,7 +156,7 @@ var _ = Describe("memberPod rendering", func() {
 
 	It("readiness-probes the client NodePort on the pod's own node IP", func() {
 		pod := memberPod(fixtureMember("new"), true, fixtureClientNodePort)
-		probe := pod.Spec.Containers[0].ReadinessProbe.ProbeHandler.Exec.Command
+		probe := pod.Spec.Containers[0].ReadinessProbe.Exec.Command
 		Expect(probe[2]).To(ContainSubstring(`--endpoints="https://${NODE_IP}:31234"`))
 	})
 
@@ -203,7 +210,7 @@ var _ = Describe("memberPod rendering", func() {
 			}
 		}
 		Expect(path).To(Equal("/var/lib/kubelet/etcd-multicluster/cluster1/cluster1-dp2"))
-		Expect(path).To(Equal(memberv1alpha1.DefaultDataDir("cluster1", "cluster1-dp2")))
+		Expect(path).To(Equal(memberv1alpha1.DefaultDataDir(fixtureQuorum, fixtureMemberName)))
 	})
 
 	It("honours an explicit dataDir", func() {
