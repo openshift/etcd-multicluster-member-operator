@@ -1,0 +1,277 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package v1alpha1
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
+)
+
+const (
+	// fixtureQuorum is the quorum the live projected Member belongs to.
+	fixtureQuorum = "cluster1"
+	// fixtureName is the live Member's name: <quorum>-<dataplane>.
+	fixtureName = "cluster1-dp1"
+	// fixtureAddress and fixtureNode are the live advertisement: the node
+	// IP the member serves on and the node that IP belongs to.
+	fixtureAddress = "10.89.1.219"
+	fixtureNode    = "dp1-control-plane"
+	// fixtureImage is the digest-pinned operand image the live Member
+	// carries (digest completed from the truncated live dump).
+	fixtureImage = "quay.io/openshift/origin-etcd@sha256:8e2ec597604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5"
+	// fixtureDataDir is the hostPath default the live Member carries.
+	fixtureDataDir = "/var/lib/kubelet/etcd-multicluster/cluster1/cluster1-dp1"
+	// fixtureCASecret and fixtureCertSecret name the member's PKI.
+	fixtureCASecret   = "cluster1-ca"
+	fixtureCertSecret = "cluster1-dp1-tls"
+
+	// Assertion fragments that recur across the tables.
+	pathQuorumName = "spec.quorumName"
+	pathMemberName = "spec.memberName"
+	msgRequired    = "required"
+	msgImmutable   = "is immutable after creation"
+)
+
+// liveMember transcribes the projected Member dumped from the running kind
+// fleet (work item #41, plan ground truth): an adopted, bootstrapped
+// hostPath member of quorum cluster1 on plane dp1.
+func liveMember() *memberv1alpha1.Member {
+	return &memberv1alpha1.Member{
+		ObjectMeta: metav1.ObjectMeta{Name: fixtureName, Namespace: fixtureQuorum, Generation: 2},
+		Spec: memberv1alpha1.MemberSpec{
+			QuorumName:          fixtureQuorum,
+			MemberName:          fixtureName,
+			Image:               fixtureImage,
+			Advertisement:       memberv1alpha1.MemberAdvertisement{Address: fixtureAddress, NodeName: fixtureNode},
+			ClientPort:          2379,
+			PeerPort:            2380,
+			DataDir:             fixtureDataDir,
+			InitialClusterState: "new",
+			InitialClusterToken: fixtureQuorum,
+			InitialCluster: []memberv1alpha1.MemberPeer{
+				{Name: fixtureName, PeerURL: "https://" + fixtureAddress + ":32611"},
+			},
+			TLS: memberv1alpha1.MemberTLS{CASecretName: fixtureCASecret, CertSecretName: fixtureCertSecret},
+		},
+		Status: memberv1alpha1.MemberStatus{
+			ClientNodePort: 31677,
+			PeerNodePort:   32611,
+			NodeIP:         fixtureAddress,
+		},
+	}
+}
+
+// pvcBackedMember is the live member with its storage moved to a data
+// claim, the shape a Dataplane with volumeClaimTemplates projects.
+func pvcBackedMember() *memberv1alpha1.Member {
+	m := liveMember()
+	m.Spec.DataDir = ""
+	m.Spec.VolumeClaimTemplates = []memberv1alpha1.MemberVolumeClaimTemplate{dataClaimTemplate()}
+	return m
+}
+
+// dataClaimTemplate is the data claim template the PVC fixture carries.
+func dataClaimTemplate() memberv1alpha1.MemberVolumeClaimTemplate {
+	return memberv1alpha1.MemberVolumeClaimTemplate{
+		Name: "data",
+		Spec: &corev1.PersistentVolumeClaimSpec{
+			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			StorageClassName: new("etcd-gp3"),
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("8Gi")},
+			},
+		},
+	}
+}
+
+// rejected asserts the error names the field path and carries the message
+// fragment, so the assertions hold on meaning, not exact wording.
+func rejected(t *testing.T, err error, path, fragment string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected rejection naming %s, got admitted", path)
+	}
+	if !strings.Contains(err.Error(), path) {
+		t.Errorf("error does not name %s: %v", path, err)
+	}
+	if !strings.Contains(err.Error(), fragment) {
+		t.Errorf("error does not say %q: %v", fragment, err)
+	}
+}
+
+func TestValidateCreate(t *testing.T) {
+	validator := MemberCustomValidator{}
+	ctx := context.Background()
+
+	t.Run("accepts the live projected Member", func(t *testing.T) {
+		if _, err := validator.ValidateCreate(ctx, liveMember()); err != nil {
+			t.Errorf("expected the live Member to be admitted, got %v", err)
+		}
+	})
+
+	cases := []struct {
+		name     string
+		mutate   func(*memberv1alpha1.Member)
+		path     string
+		fragment string
+	}{
+		{"namespace is not the quorum", func(m *memberv1alpha1.Member) { m.Namespace = "elsewhere" },
+			pathQuorumName, "must equal metadata.namespace"},
+		{"name is not the memberName", func(m *memberv1alpha1.Member) { m.Spec.MemberName = "cluster1-dp9" },
+			pathMemberName, "must equal metadata.name"},
+		{"caSecretName empty", func(m *memberv1alpha1.Member) { m.Spec.TLS.CASecretName = "" },
+			"spec.tls.caSecretName", msgRequired},
+		{"certSecretName empty", func(m *memberv1alpha1.Member) { m.Spec.TLS.CertSecretName = "" },
+			"spec.tls.certSecretName", msgRequired},
+		{"clientPort zero", func(m *memberv1alpha1.Member) { m.Spec.ClientPort = 0 },
+			"spec.clientPort", "must not be zero"},
+		{"peerPort zero", func(m *memberv1alpha1.Member) { m.Spec.PeerPort = 0 },
+			"spec.peerPort", "must not be zero"},
+		{"quorumName empty", func(m *memberv1alpha1.Member) { m.Spec.QuorumName = "" },
+			pathQuorumName, msgRequired},
+		{"memberName empty", func(m *memberv1alpha1.Member) { m.Spec.MemberName = "" },
+			pathMemberName, msgRequired},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := liveMember()
+			tc.mutate(m)
+			_, err := validator.ValidateCreate(ctx, m)
+			rejected(t, err, tc.path, tc.fragment)
+		})
+	}
+}
+
+func TestValidateUpdate(t *testing.T) {
+	validator := MemberCustomValidator{}
+	ctx := context.Background()
+
+	t.Run("accepts a re-publish of the unchanged spec", func(t *testing.T) {
+		// This is what control does every reconcile; a false reject here
+		// breaks the whole system.
+		_, err := validator.ValidateUpdate(ctx, liveMember(), liveMember())
+		if err != nil {
+			t.Errorf("expected an unchanged re-publish to be admitted, got %v", err)
+		}
+	})
+
+	t.Run("accepts a rewritten initialCluster (bootstrap completion)", func(t *testing.T) {
+		oldM, newM := liveMember(), liveMember()
+		newM.Spec.InitialCluster = []memberv1alpha1.MemberPeer{
+			{Name: fixtureName, PeerURL: "https://" + fixtureAddress + ":32611"},
+			{Name: "cluster1-dp2", PeerURL: "https://10.89.1.220:32611"},
+		}
+		newM.Spec.InitialClusterState = "existing"
+		if _, err := validator.ValidateUpdate(ctx, oldM, newM); err != nil {
+			t.Errorf("expected bootstrap completion to be admitted, got %v", err)
+		}
+	})
+
+	t.Run("advertisement", func(t *testing.T) {
+		t.Run("accepts a re-advertise with a new address and nodeName", func(t *testing.T) {
+			oldM, newM := liveMember(), liveMember()
+			newM.Spec.Advertisement = memberv1alpha1.MemberAdvertisement{Address: "10.89.1.220", NodeName: "dp1-worker"}
+			if _, err := validator.ValidateUpdate(ctx, oldM, newM); err != nil {
+				t.Errorf("expected a re-advertise to be admitted, got %v", err)
+			}
+		})
+		t.Run("rejects clearing a set advertisement", func(t *testing.T) {
+			oldM, newM := liveMember(), liveMember()
+			newM.Spec.Advertisement = memberv1alpha1.MemberAdvertisement{}
+			_, err := validator.ValidateUpdate(ctx, oldM, newM)
+			rejected(t, err, "spec.advertisement", "never cleared")
+		})
+		t.Run("rejects an advertisement with an address but no nodeName", func(t *testing.T) {
+			oldM, newM := liveMember(), liveMember()
+			newM.Spec.Advertisement = memberv1alpha1.MemberAdvertisement{Address: "10.89.1.220"}
+			_, err := validator.ValidateUpdate(ctx, oldM, newM)
+			rejected(t, err, "spec.advertisement.nodeName", msgRequired)
+		})
+		t.Run("rejects an advertisement with a nodeName but no address", func(t *testing.T) {
+			oldM, newM := liveMember(), liveMember()
+			newM.Spec.Advertisement = memberv1alpha1.MemberAdvertisement{NodeName: "dp1-worker"}
+			_, err := validator.ValidateUpdate(ctx, oldM, newM)
+			rejected(t, err, "spec.advertisement.address", msgRequired)
+		})
+	})
+
+	t.Run("rejects each immutable field mutated once", func(t *testing.T) {
+		mutations := []struct {
+			name   string
+			mutate func(*memberv1alpha1.Member)
+			path   string
+		}{
+			{"image", func(m *memberv1alpha1.Member) { m.Spec.Image = "quay.io/openshift/origin-etcd@sha256:deadbeef" }, "spec.image"},
+			{"dataDir", func(m *memberv1alpha1.Member) {
+				m.Spec.DataDir = "/var/lib/kubelet/etcd-multicluster/cluster1/elsewhere"
+			}, "spec.dataDir"},
+			{"zone", func(m *memberv1alpha1.Member) { m.Spec.Zone = "us-east-2b" }, "spec.zone"},
+			{"memberName", func(m *memberv1alpha1.Member) { m.Spec.MemberName = "cluster1-dp9" }, "spec.memberName"},
+			{"quorumName", func(m *memberv1alpha1.Member) { m.Spec.QuorumName = "cluster9" }, "spec.quorumName"},
+			{"clientPort", func(m *memberv1alpha1.Member) { m.Spec.ClientPort = 22379 }, "spec.clientPort"},
+			{"peerPort", func(m *memberv1alpha1.Member) { m.Spec.PeerPort = 22380 }, "spec.peerPort"},
+			{"tls.caSecretName", func(m *memberv1alpha1.Member) { m.Spec.TLS.CASecretName = "cluster9-ca" }, "spec.tls.caSecretName"},
+			{"tls.certSecretName", func(m *memberv1alpha1.Member) { m.Spec.TLS.CertSecretName = "cluster1-dp1-tls2" }, "spec.tls.certSecretName"},
+		}
+		for _, tc := range mutations {
+			t.Run(tc.name, func(t *testing.T) {
+				oldM, newM := liveMember(), liveMember()
+				tc.mutate(newM)
+				_, err := validator.ValidateUpdate(ctx, oldM, newM)
+				rejected(t, err, tc.path, msgImmutable)
+			})
+		}
+
+		t.Run("volumeClaimTemplates", func(t *testing.T) {
+			t.Run("rejects a resized claim", func(t *testing.T) {
+				oldM, newM := pvcBackedMember(), pvcBackedMember()
+				bigger := dataClaimTemplate()
+				bigger.Spec.Resources.Requests = corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("16Gi")}
+				newM.Spec.VolumeClaimTemplates = []memberv1alpha1.MemberVolumeClaimTemplate{bigger}
+				_, err := validator.ValidateUpdate(ctx, oldM, newM)
+				rejected(t, err, "spec.volumeClaimTemplates", msgImmutable)
+			})
+			t.Run("rejects dropping the claims for hostPath", func(t *testing.T) {
+				oldM, newM := pvcBackedMember(), pvcBackedMember()
+				newM.Spec.VolumeClaimTemplates = nil
+				newM.Spec.DataDir = fixtureDataDir
+				_, err := validator.ValidateUpdate(ctx, oldM, newM)
+				rejected(t, err, "spec.volumeClaimTemplates", msgImmutable)
+			})
+			t.Run("admits an unchanged claim", func(t *testing.T) {
+				_, err := validator.ValidateUpdate(ctx, pvcBackedMember(), pvcBackedMember())
+				if err != nil {
+					t.Errorf("expected an unchanged PVC member to be admitted, got %v", err)
+				}
+			})
+		})
+	})
+}
+
+func TestValidateDelete(t *testing.T) {
+	validator := MemberCustomValidator{}
+	if _, err := validator.ValidateDelete(context.Background(), liveMember()); err != nil {
+		t.Errorf("expected delete to be admitted, got %v", err)
+	}
+}
