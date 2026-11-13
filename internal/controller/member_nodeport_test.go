@@ -44,11 +44,11 @@ func newNodePortMember(name string, adopted bool) *memberv1alpha1.Member {
 		initial, advertisement = nil, memberv1alpha1.MemberAdvertisement{}
 	}
 	return &memberv1alpha1.Member{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
 		Spec: memberv1alpha1.MemberSpec{
 			QuorumName:          "np",
 			MemberName:          name,
-			Image:               "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5",
+			Image:               fixtureImage,
 			Advertisement:       advertisement,
 			InitialClusterToken: "np",
 			InitialClusterState: "new",
@@ -77,7 +77,7 @@ var _ = Describe("Member NodePort Services", func() {
 	rec := func() *MemberReconciler {
 		return &MemberReconciler{
 			Client: k8sClient, Scheme: k8sClient.Scheme(),
-			APIReader: k8sClient, CleanupNamespace: "default",
+			APIReader: k8sClient, CleanupNamespace: testNamespace,
 		}
 	}
 	reconcileOnce := func(m *memberv1alpha1.Member) reconcile.Result {

@@ -122,9 +122,9 @@ func cleanupPod(m *memberv1alpha1.Member, namespace string) *corev1.Pod {
 				Command: []string{"/usr/bin/sh", "-ec", script},
 				Env:     env,
 				SecurityContext: &corev1.SecurityContext{
-					RunAsUser: ptrTo(int64(0)),
+					RunAsUser: new(int64(0)),
 				},
-				VolumeMounts: []corev1.VolumeMount{{Name: "data", MountPath: cleanupMount}},
+				VolumeMounts: []corev1.VolumeMount{{Name: dataClaimName, MountPath: cleanupMount}},
 				Resources: corev1.ResourceRequirements{
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU:    resource.MustParse("10m"),
@@ -133,7 +133,7 @@ func cleanupPod(m *memberv1alpha1.Member, namespace string) *corev1.Pod {
 				},
 			}},
 			Volumes: []corev1.Volume{{
-				Name:         "data",
+				Name:         dataClaimName,
 				VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: hostPath}},
 			}},
 		},
@@ -150,8 +150,6 @@ func cleanupNode(m *memberv1alpha1.Member) string {
 	}
 	return m.Status.NodeName
 }
-
-func ptrTo[T any](v T) *T { return &v }
 
 // finalize runs while the Member is being deleted: stop the member pod
 // (nothing may write the data dir during the wipe), wipe the data from the

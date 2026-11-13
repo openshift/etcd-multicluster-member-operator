@@ -68,13 +68,13 @@ var _ = Describe("Member deletion", func() {
 	ctx := context.Background()
 	newMember := func(name, node string) *memberv1alpha1.Member {
 		m := fixtureMember("new")
-		m.Name, m.Namespace, m.Spec.MemberName, m.Spec.Advertisement.NodeName = name, "default", name, node
+		m.Name, m.Namespace, m.Spec.MemberName, m.Spec.Advertisement.NodeName = name, testNamespace, name, node
 		m.ResourceVersion = ""
 		Expect(k8sClient.Create(ctx, m)).To(Succeed())
 		return m
 	}
 	rec := func() *MemberReconciler {
-		return &MemberReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), CleanupNamespace: "default"}
+		return &MemberReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), CleanupNamespace: testNamespace}
 	}
 	reconcileOnce := func(m *memberv1alpha1.Member) reconcile.Result {
 		res, err := rec().Reconcile(ctx, reconcile.Request{NamespacedName: keyOf(m)})
@@ -108,7 +108,7 @@ var _ = Describe("Member deletion", func() {
 		Expect(res.RequeueAfter).To(BeNumerically(">", 0))
 
 		cleaner := &corev1.Pod{}
-		key := types.NamespacedName{Namespace: "default", Name: cleanupPodName(m)}
+		key := types.NamespacedName{Namespace: testNamespace, Name: cleanupPodName(m)}
 		Expect(k8sClient.Get(ctx, key, cleaner)).To(Succeed())
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, keyOf(m), &corev1.Pod{}))).To(BeTrue(),
 			"a deleted Member must not get its pod back")

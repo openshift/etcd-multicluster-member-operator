@@ -269,15 +269,15 @@ func memberLabels(m *memberv1alpha1.Member) map[string]string {
 }
 
 // memberPodPorts are the ports etcd listens on inside the pod.
-func memberPodPorts(m *memberv1alpha1.Member) (client, peer int32) {
-	client, peer = m.Spec.ClientPort, m.Spec.PeerPort
-	if client == 0 {
-		client = defaultClientPort
+func memberPodPorts(m *memberv1alpha1.Member) (clientPort, peerPort int32) {
+	clientPort, peerPort = m.Spec.ClientPort, m.Spec.PeerPort
+	if clientPort == 0 {
+		clientPort = defaultClientPort
 	}
-	if peer == 0 {
-		peer = defaultPeerPort
+	if peerPort == 0 {
+		peerPort = defaultPeerPort
 	}
-	return client, peer
+	return clientPort, peerPort
 }
 
 // memberService renders the per-member NodePort Service. Both ports leave
@@ -422,16 +422,16 @@ func (r *MemberReconciler) ensurePVCs(ctx context.Context, m *memberv1alpha1.Mem
 }
 
 // serviceNodePorts reads the assigned client and peer NodePorts.
-func serviceNodePorts(svc *corev1.Service) (client, peer int32) {
+func serviceNodePorts(svc *corev1.Service) (clientPort, peerPort int32) {
 	for _, p := range svc.Spec.Ports {
 		switch p.Name {
 		case "client":
-			client = p.NodePort
+			clientPort = p.NodePort
 		case "peer":
-			peer = p.NodePort
+			peerPort = p.NodePort
 		}
 	}
-	return client, peer
+	return clientPort, peerPort
 }
 
 // podTemplateHash fingerprints the rendered pod spec for drift detection.
@@ -737,7 +737,7 @@ exec ` + etcdBin + ` "$@"`
 func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32) *corev1.Pod {
 	clientPort, peerPort := memberPodPorts(m)
 
-	dataVolume := corev1.Volume{Name: "data"}
+	dataVolume := corev1.Volume{Name: dataClaimName}
 	nodeSelector := map[string]string{}
 	var nodeAffinity *corev1.NodeAffinity
 	if m.Spec.Zone != "" {
@@ -1003,7 +1003,11 @@ func joinWipeInitContainers(image, clusterState string) []corev1.Container {
 // SetupWithManager sets up the controller with the Manager.
 func (r *MemberReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Recorder == nil {
-		r.Recorder = mgr.GetEventRecorderFor("member-controller")
+		// core/v1 Events on purpose: the harness asserts membership records with
+		// `kubectl get events` (readvertise.sh, replace.sh), which reads core/v1
+		// only. The events.k8s.io/v1 migration changes that surface and is its
+		// own change, tracked on #30.
+		r.Recorder = mgr.GetEventRecorderFor("member-controller") //nolint:staticcheck // EventRecorder v1 migration is #30.
 	}
 	if r.APIReader == nil {
 		r.APIReader = mgr.GetAPIReader()
