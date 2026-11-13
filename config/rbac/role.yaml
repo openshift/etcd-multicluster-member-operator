@@ -44,6 +44,13 @@ rules:
   - list
   - watch
 - apiGroups:
+  - admissionregistration.k8s.io
+  resources:
+  - validatingwebhookconfigurations
+  verbs:
+  - get
+  - patch
+- apiGroups:
   - etcd-multicluster.managed.openshift.io
   resources:
   - members

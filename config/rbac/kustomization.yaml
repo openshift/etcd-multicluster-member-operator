@@ -9,6 +9,10 @@ resources:
 - role_binding.yaml
 - leader_election_role.yaml
 - leader_election_role_binding.yaml
+# The webhook certificate manager reads and writes its Secret in the
+# operator's namespace only (#41) — a Role, not a ClusterRole.
+- webhook_cert_role.yaml
+- webhook_cert_role_binding.yaml
 # The following RBAC configurations are used to protect
 # the metrics endpoint with authn/authz. These configurations
 # ensure that only authorized users and service accounts

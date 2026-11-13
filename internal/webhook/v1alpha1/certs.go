@@ -176,13 +176,13 @@ func (w *WebhookCerts) LeafNotAfter() time.Time {
 	return time.Time{}
 }
 
+// +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingwebhookconfigurations,verbs=get;patch
+
 // Start runs the certificate lifecycle as a manager.Runnable: it patches
 // the CA bundle into the ValidatingWebhookConfiguration at start, then
 // checks the rotation window hourly, re-issuing the leaf and re-patching
 // the bundle when it closes. The CA never changes on a leaf roll, so the
 // re-patch is an idempotent no-op in the normal case.
-//
-// +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingwebhookconfigurations,verbs=get;patch
 func (w *WebhookCerts) Start(ctx context.Context) error {
 	log := logf.FromContext(ctx)
 	if err := w.PatchCABundle(ctx); err != nil {

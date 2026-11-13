@@ -1,0 +1,20 @@
+# Permissions the webhook certificate manager needs in the operator's
+# own namespace only (#41): the serving PKI lives in a Secret there.
+# Deliberately a Role, not a marker on the manager ClusterRole — the
+# operator has no business reading Secrets in any other namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  labels:
+    app.kubernetes.io/name: operator
+    app.kubernetes.io/managed-by: kustomize
+  name: webhook-cert-role
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - get
+  - create
+  - update
