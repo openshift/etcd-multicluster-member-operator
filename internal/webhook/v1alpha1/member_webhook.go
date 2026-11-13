@@ -1,0 +1,203 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package v1alpha1 holds the admission webhooks served by the member operator
+// on each data plane. ADR-0018 left the projected Member unguarded: every
+// invariant that keeps a member safe was control-operator discipline on the
+// management cluster, and anything holding the data-plane credential could
+// write the CR directly (ADR-0035). IAM answers who; admission answers what.
+package v1alpha1
+
+import (
+	"context"
+	"fmt"
+
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation/field"
+	ctrl "sigs.k8s.io/controller-runtime"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
+
+	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
+)
+
+// memberGroupKind names Member in the Invalid errors admission returns.
+var memberGroupKind = schema.GroupKind{Group: "etcd-multicluster.managed.openshift.io", Kind: "Member"}
+
+// memberlog is for logging in this package.
+var memberlog = logf.Log.WithName("member-resource")
+
+// SetupMemberWebhookWithManager registers the webhook for Member in the manager.
+func SetupMemberWebhookWithManager(mgr ctrl.Manager) error {
+	return ctrl.NewWebhookManagedBy(mgr, &memberv1alpha1.Member{}).
+		WithValidator(&MemberCustomValidator{}).
+		Complete()
+}
+
+// +kubebuilder:webhook:path=/validate-etcd-multicluster-managed-openshift-io-v1alpha1-member,mutating=false,failurePolicy=fail,sideEffects=None,groups=etcd-multicluster.managed.openshift.io,resources=members,verbs=create;update,versions=v1alpha1,name=vmember-v1alpha1.kb.io,admissionReviewVersions=v1
+
+// MemberCustomValidator validates Member resources on the data plane they
+// live on: the projection contract (namespace is the quorum, name is the
+// member, TLS secrets named, ports defaulted), immutability of everything
+// that pins a member's identity and storage (memberName, quorumName, image,
+// dataDir, volumeClaimTemplates, zone, ports, TLS secret names — changes
+// roll out through member replacement, ADR-0021/ADR-0032), and the
+// advertisement grammar of ADR-0036: it may be replaced as a whole, never
+// cleared, and always carries both an address and a nodeName. The bootstrap
+// fields (initialCluster, initialClusterState, initialClusterToken) stay
+// mutable: the control operator writes the completed member list onto a
+// pending Member, and freezing them would break bootstrap.
+type MemberCustomValidator struct{}
+
+// ValidateCreate implements admission.Validator so a webhook will be registered for the type Member.
+func (v *MemberCustomValidator) ValidateCreate(_ context.Context, obj *memberv1alpha1.Member) (admission.Warnings, error) {
+	memberlog.Info("Validation for Member upon creation", "name", obj.GetName())
+	return nil, validateProjection(obj)
+}
+
+// ValidateUpdate implements admission.Validator so a webhook will be registered for the type Member.
+func (v *MemberCustomValidator) ValidateUpdate(_ context.Context, oldObj, newObj *memberv1alpha1.Member) (admission.Warnings, error) {
+	memberlog.Info("Validation for Member upon update", "name", newObj.GetName())
+	if err := validateImmutability(oldObj, newObj); err != nil {
+		return nil, err
+	}
+	return nil, validateAdvertisement(oldObj, newObj)
+}
+
+// ValidateDelete implements admission.Validator so a webhook will be registered for the type Member.
+func (v *MemberCustomValidator) ValidateDelete(_ context.Context, obj *memberv1alpha1.Member) (admission.Warnings, error) {
+	memberlog.Info("Validation for Member upon deletion", "name", obj.GetName())
+	return nil, nil
+}
+
+// validateProjection enforces the shape the control operator projects
+// (control-operator/internal/controller/project.go): a Member is created
+// inside its quorum's namespace, named after its member, with the PKI
+// secrets and ports the member pod renders. A Member that violates the
+// shape was not written by control and cannot run.
+func validateProjection(obj *memberv1alpha1.Member) error {
+	var errs field.ErrorList
+	if obj.Spec.QuorumName == "" {
+		errs = append(errs, field.Required(field.NewPath("spec", "quorumName"), "quorumName is required"))
+	} else if obj.Namespace != obj.Spec.QuorumName {
+		errs = append(errs, field.Invalid(field.NewPath("spec", "quorumName"), obj.Spec.QuorumName,
+			fmt.Sprintf("a Member is projected into its quorum's namespace: quorumName must equal metadata.namespace %q", obj.Namespace)))
+	}
+	if obj.Spec.MemberName == "" {
+		errs = append(errs, field.Required(field.NewPath("spec", "memberName"), "memberName is required"))
+	} else if obj.Spec.MemberName != obj.Name {
+		errs = append(errs, field.Invalid(field.NewPath("spec", "memberName"), obj.Spec.MemberName,
+			fmt.Sprintf("a Member is named after its member: memberName must equal metadata.name %q", obj.Name)))
+	}
+	if obj.Spec.TLS.CASecretName == "" {
+		errs = append(errs, field.Required(field.NewPath("spec", "tls", "caSecretName"), "caSecretName is required"))
+	}
+	if obj.Spec.TLS.CertSecretName == "" {
+		errs = append(errs, field.Required(field.NewPath("spec", "tls", "certSecretName"), "certSecretName is required"))
+	}
+	if obj.Spec.ClientPort == 0 {
+		errs = append(errs, field.Invalid(field.NewPath("spec", "clientPort"), obj.Spec.ClientPort,
+			"clientPort must not be zero: the API server defaults it to 2379"))
+	}
+	if obj.Spec.PeerPort == 0 {
+		errs = append(errs, field.Invalid(field.NewPath("spec", "peerPort"), obj.Spec.PeerPort,
+			"peerPort must not be zero: the API server defaults it to 2380"))
+	}
+	if len(errs) == 0 {
+		return nil
+	}
+	return apierrors.NewInvalid(memberGroupKind, obj.Name, errs)
+}
+
+// validateImmutability rejects any change to the fields that pin a member's
+// identity, placement and storage. Control preserves these values on every
+// reconcile (mergeMemberSpec); anything else changing them is not a rollout
+// but a corruption of a running member. Changes roll out through member
+// replacement (ADR-0021/ADR-0032).
+func validateImmutability(oldObj, newObj *memberv1alpha1.Member) error {
+	immutable := []struct {
+		path    *field.Path
+		changed bool
+		value   any
+		why     string
+	}{
+		{field.NewPath("spec", "memberName"), oldObj.Spec.MemberName != newObj.Spec.MemberName, newObj.Spec.MemberName,
+			"the member's name is its identity in the etcd cluster"},
+		{field.NewPath("spec", "quorumName"), oldObj.Spec.QuorumName != newObj.Spec.QuorumName, newObj.Spec.QuorumName,
+			"the quorum owns the member and its namespace"},
+		{field.NewPath("spec", "image"), oldObj.Spec.Image != newObj.Spec.Image, newObj.Spec.Image,
+			"a blanket image change would restart every member at once"},
+		{field.NewPath("spec", "dataDir"), oldObj.Spec.DataDir != newObj.Spec.DataDir, newObj.Spec.DataDir,
+			"the member's data lives at this path"},
+		{field.NewPath("spec", "volumeClaimTemplates"),
+			!equality.Semantic.DeepEqual(oldObj.Spec.VolumeClaimTemplates, newObj.Spec.VolumeClaimTemplates), newObj.Spec.VolumeClaimTemplates,
+			"storage is fixed for the member's life"},
+		{field.NewPath("spec", "zone"), oldObj.Spec.Zone != newObj.Spec.Zone, newObj.Spec.Zone,
+			"the zone is part of the member's identity under clusterZone"},
+		{field.NewPath("spec", "clientPort"), oldObj.Spec.ClientPort != newObj.Spec.ClientPort, newObj.Spec.ClientPort,
+			"the port is part of the member's advertised URLs"},
+		{field.NewPath("spec", "peerPort"), oldObj.Spec.PeerPort != newObj.Spec.PeerPort, newObj.Spec.PeerPort,
+			"the port is part of the member's advertised URLs"},
+		{field.NewPath("spec", "tls", "caSecretName"), oldObj.Spec.TLS.CASecretName != newObj.Spec.TLS.CASecretName, newObj.Spec.TLS.CASecretName,
+			"the CA secret names the quorum's PKI"},
+		{field.NewPath("spec", "tls", "certSecretName"), oldObj.Spec.TLS.CertSecretName != newObj.Spec.TLS.CertSecretName, newObj.Spec.TLS.CertSecretName,
+			"the certificate secret names the member's PKI"},
+	}
+	var errs field.ErrorList
+	for _, f := range immutable {
+		if f.changed {
+			errs = append(errs, field.Invalid(f.path, f.value,
+				fmt.Sprintf("%s is immutable after creation: %s (roll out through member replacement, ADR-0021/ADR-0032)", f.path, f.why)))
+		}
+	}
+	if len(errs) == 0 {
+		return nil
+	}
+	return apierrors.NewInvalid(memberGroupKind, newObj.Name, errs)
+}
+
+// validateAdvertisement enforces the ADR-0036 grammar: an advertisement is
+// either absent (the member is not adopted yet) or complete, and once set
+// it may be replaced as a whole — the control operator's re-advertise
+// path — but never cleared: etcd's member list carries the peer URL built
+// from it and the pod's gate will not start etcd without it.
+func validateAdvertisement(oldObj, newObj *memberv1alpha1.Member) error {
+	oldAdv, newAdv := oldObj.Spec.Advertisement, newObj.Spec.Advertisement
+	if oldAdv == newAdv {
+		return nil
+	}
+	if newAdv == (memberv1alpha1.MemberAdvertisement{}) {
+		return apierrors.NewInvalid(memberGroupKind, newObj.Name, field.ErrorList{
+			field.Invalid(field.NewPath("spec", "advertisement"), newAdv,
+				"spec.advertisement may be replaced by the control operator but never cleared (ADR-0036)"),
+		})
+	}
+	var errs field.ErrorList
+	if newAdv.Address == "" {
+		errs = append(errs, field.Required(field.NewPath("spec", "advertisement", "address"),
+			"address is required when advertisement is set"))
+	}
+	if newAdv.NodeName == "" {
+		errs = append(errs, field.Required(field.NewPath("spec", "advertisement", "nodeName"),
+			"nodeName is required when advertisement is set"))
+	}
+	if len(errs) == 0 {
+		return nil
+	}
+	return apierrors.NewInvalid(memberGroupKind, newObj.Name, errs)
+}
