@@ -101,6 +101,14 @@ const (
 	// still says "false" — recognises data it initialised and keeps it.
 	memberUIDAnnotation = "etcd-multicluster.managed.openshift.io/member-uid"
 
+	// annReplacedFrom carries the UID of the Member this one replaced
+	// through the control operator's data-retaining replacement (#42,
+	// ND1/ND2). The key is the control operator's contract (its update.go
+	// stamps it on the in-place successor); the member operator reads it so
+	// the join wipe can tell a successor's retained data from a previous
+	// membership's stale data.
+	annReplacedFrom = "etcd-multicluster.managed.openshift.io/replaced-from"
+
 	// wipeMarker is the file the join wipe leaves in the data dir.
 	wipeMarker = ".member-uid"
 
@@ -836,16 +844,22 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32) *
 	if !dataWiped {
 		wiped = "false"
 	}
+	annotations := map[string]string{
+		dataWipedAnnotation: wiped,
+		memberUIDAnnotation: string(m.UID),
+	}
+	// The replaced-from UID rides along so the join wipe can recognise the
+	// retained data of the Member this one replaces (#42, ND1/ND2).
+	if replacedFrom := m.Annotations[annReplacedFrom]; replacedFrom != "" {
+		annotations[annReplacedFrom] = replacedFrom
+	}
 
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      m.Spec.MemberName,
-			Namespace: m.Namespace,
-			Annotations: map[string]string{
-				dataWipedAnnotation: wiped,
-				memberUIDAnnotation: string(m.UID),
-			},
-			Labels: memberLabels(m),
+			Name:        m.Spec.MemberName,
+			Namespace:   m.Namespace,
+			Annotations: annotations,
+			Labels:      memberLabels(m),
 		},
 		Spec: corev1.PodSpec{
 			DNSPolicy:      corev1.DNSClusterFirst,
@@ -978,7 +992,12 @@ func memberAntiAffinity() *corev1.PodAntiAffinity {
 // dir does not carry this Member's UID marker (memberUIDAnnotation): the
 // annotation alone is fixed at pod creation, so a node reboot — which
 // recreates the sandbox and re-runs init containers of the SAME pod — would
-// wipe an initialised member. Every run, wipe or keep, leaves the marker, so
+// wipe an initialised member. The marker of the Member this one replaced
+// (annReplacedFrom, #42 ND1/ND2) counts as this Member's own: an in-place
+// successor restarts on its predecessor's retained data, and wiping it
+// would break the retention contract (observed live: a patch roll of a
+// member that had joined wiped the retained WAL and the successor could
+// never start again). Every run, wipe or keep, leaves the marker, so
 // restarts, image rolls and node reboots of an initialised member keep its
 // data, including members that predate the marker (their later pods keep
 // and mark).
@@ -989,7 +1008,9 @@ func joinWipeInitContainers(image, clusterState string) []corev1.Container {
 		return nil
 	}
 	cmd := `marker="${MEMBER_DATA_DIR}/` + wipeMarker + `"` +
-		`; if [ "${MEMBER_DATA_WIPED}" != "true" ] && [ "$(cat "${marker}" 2>/dev/null)" != "${MEMBER_UID}" ]; then` +
+		`; if [ "${MEMBER_DATA_WIPED}" != "true" ]` +
+		` && [ "$(cat "${marker}" 2>/dev/null)" != "${MEMBER_UID}" ]` +
+		` && { [ -z "${MEMBER_REPLACED_FROM}" ] || [ "$(cat "${marker}" 2>/dev/null)" != "${MEMBER_REPLACED_FROM}" ]; }; then` +
 		` find "${MEMBER_DATA_DIR}" -mindepth 1 -delete` +
 		` && echo "wiped stale member data in ${MEMBER_DATA_DIR}";` +
 		` else echo "member data already initialized; keeping ${MEMBER_DATA_DIR}"; fi` +
@@ -1013,6 +1034,14 @@ func joinWipeInitContainers(image, clusterState string) []corev1.Container {
 				ValueFrom: &corev1.EnvVarSource{
 					FieldRef: &corev1.ObjectFieldSelector{
 						FieldPath: fmt.Sprintf("metadata.annotations['%s']", memberUIDAnnotation),
+					},
+				},
+			},
+			{
+				Name: "MEMBER_REPLACED_FROM",
+				ValueFrom: &corev1.EnvVarSource{
+					FieldRef: &corev1.ObjectFieldSelector{
+						FieldPath: fmt.Sprintf("metadata.annotations['%s']", annReplacedFrom),
 					},
 				},
 			},
