@@ -67,7 +67,9 @@ func SetupMemberWebhookWithManager(mgr ctrl.Manager) error {
 // cleared, and always carries both an address and a nodeName. The bootstrap
 // fields (initialCluster, initialClusterState, initialClusterToken) stay
 // mutable: the control operator writes the completed member list onto a
-// pending Member, and freezing them would break bootstrap.
+// pending Member, and freezing them would break bootstrap. The retention
+// latch spec.retainData is mutable in one direction only: setting it is
+// admitted, clearing it is rejected (#42).
 type MemberCustomValidator struct{}
 
 // ValidateCreate implements admission.Validator so a webhook will be registered for the type Member.
@@ -80,6 +82,9 @@ func (v *MemberCustomValidator) ValidateCreate(_ context.Context, obj *memberv1a
 func (v *MemberCustomValidator) ValidateUpdate(_ context.Context, oldObj, newObj *memberv1alpha1.Member) (admission.Warnings, error) {
 	memberlog.Info("Validation for Member upon update", "name", newObj.GetName())
 	if err := validateImmutability(oldObj, newObj); err != nil {
+		return nil, err
+	}
+	if err := validateRetentionLatch(oldObj, newObj); err != nil {
 		return nil, err
 	}
 	return nil, validateAdvertisement(oldObj, newObj)
@@ -175,6 +180,25 @@ func validateImmutability(oldObj, newObj *memberv1alpha1.Member) error {
 		return nil
 	}
 	return apierrors.NewInvalid(memberGroupKind, newObj.Name, errs)
+}
+
+// validateRetentionLatch enforces the one-way data-retention latch (#42):
+// setting spec.retainData is admitted — the control operator does exactly
+// that immediately before deleting the member for an in-place update — but
+// clearing it once set is rejected. The latch is a deletion-time contract:
+// the successor member created after the deletion adopts the retained data,
+// so a cleared latch would promise cleanup the deletion already skipped.
+// The field is not part of the immutable set: false to true is the one
+// spec transition besides the bootstrap and advertisement writes that a
+// running member legitimately receives.
+func validateRetentionLatch(oldObj, newObj *memberv1alpha1.Member) error {
+	if oldObj.Spec.RetainData && !newObj.Spec.RetainData {
+		return apierrors.NewInvalid(memberGroupKind, newObj.Name, field.ErrorList{
+			field.Invalid(field.NewPath("spec", "retainData"), newObj.Spec.RetainData,
+				"data retention is a one-way latch; the successor member adopts the data"),
+		})
+	}
+	return nil
 }
 
 // validateAdvertisement enforces the ADR-0036 grammar: an advertisement is

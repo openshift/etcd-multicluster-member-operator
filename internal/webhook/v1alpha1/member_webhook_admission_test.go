@@ -107,6 +107,25 @@ var _ = Describe("Member admission webhook", func() {
 		Expect(k8sClient.Update(ctx, m)).To(Succeed())
 	})
 
+	It("admits setting the retention latch", func() {
+		m := admissionMember("cluster1-latch")
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		m.Spec.RetainData = true
+		Expect(k8sClient.Update(ctx, m)).To(Succeed())
+	})
+
+	It("rejects clearing the retention latch", func() {
+		m := admissionMember("cluster1-unlatch")
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		m.Spec.RetainData = true
+		Expect(k8sClient.Update(ctx, m)).To(Succeed())
+		m.Spec.RetainData = false
+		err := k8sClient.Update(ctx, m)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("spec.retainData"))
+		Expect(err.Error()).To(ContainSubstring("one-way latch"))
+	})
+
 	It("admits delete", func() {
 		m := admissionMember("cluster1-delete")
 		Expect(k8sClient.Create(ctx, m)).To(Succeed())
