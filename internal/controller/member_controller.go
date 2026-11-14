@@ -387,8 +387,11 @@ func pvcName(m *memberv1alpha1.Member, claimName string) string {
 // Member so it goes when the Member does (the cleanup finalizer also
 // deletes it explicitly). An existing claim is verified by presence only:
 // its spec is immutable once bound and its storage is the member's data,
-// so this never rewrites it — create-or-verify, never mutate. A hostPath
-// member has no templates and this is a no-op.
+// so this never rewrites it — create-or-verify, never mutate. The one
+// exception is a claim retained for this member by its predecessor (#42):
+// it is adopted — controller reference taken, retention annotations
+// cleared — so the successor runs on the retained data. A hostPath member
+// has no templates and this is a no-op.
 func (r *MemberReconciler) ensurePVCs(ctx context.Context, m *memberv1alpha1.Member) error {
 	for i := range m.Spec.VolumeClaimTemplates {
 		tmpl := &m.Spec.VolumeClaimTemplates[i]
@@ -416,6 +419,23 @@ func (r *MemberReconciler) ensurePVCs(ctx context.Context, m *memberv1alpha1.Mem
 		}
 		if err != nil {
 			return err
+		}
+		// A claim its predecessor retained for this member's identity: take
+		// it back. The retention path cleared the owner references, so the
+		// claim survived the predecessor's deletion; adoption restores the
+		// controller reference and drops the annotations the retention sweep
+		// reads, so an adopted claim is never collected. Only the metadata
+		// changes — the spec and the data it holds are untouched.
+		if existing.Annotations[annRetainedFor] == m.Namespace+"/"+m.Name {
+			base := existing.DeepCopy()
+			if err := controllerutil.SetControllerReference(m, &existing, r.Scheme); err != nil {
+				return err
+			}
+			delete(existing.Annotations, annRetainedFor)
+			delete(existing.Annotations, annRetainedAt)
+			if err := r.Patch(ctx, &existing, client.MergeFrom(base)); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
