@@ -822,8 +822,10 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32) *
 		"--client-cert-auth=true",
 		// etcd peer mTLS (ADR-0003); --peer-auto-tls prohibited. The peer
 		// listener verifies the client certificate's SANs against the
-		// connection's source address: the Service is Local and the source
-		// is the dialing member's node IP, its certificate's SAN (ADR-0036).
+		// connection's source address: the Service is Local, so the source
+		// is the dialing member's node IP (cross-plane, SNATed) or its own
+		// pod IP (same-plane pod-to-pod) — both certificate SANs (#42,
+		// ND12; ADR-0036).
 		fmt.Sprintf("--peer-cert-file=%s/tls.crt", serverCert),
 		fmt.Sprintf("--peer-key-file=%s/tls.key", serverCert),
 		fmt.Sprintf("--peer-trusted-ca-file=%s/ca.crt", caCertDir),
