@@ -183,12 +183,13 @@ func (s *RetainedClaimSweep) record(ctx context.Context, claim *corev1.Persisten
 		Reason: "RetainedClaimDeleted",
 		Message: fmt.Sprintf("Deleted claim %s/%s retained for absent Member %s (no successor adopted it)",
 			claim.Namespace, claim.Name, memberKey.String()),
-		Source:              corev1.EventSource{Component: "retained-claims-sweep"},
-		FirstTimestamp:      now,
-		LastTimestamp:       now,
-		Count:               1,
-		EventTime:           metav1.MicroTime{Time: now.Time},
-		ReportingController: "retained-claims-sweep",
+		// Legacy-style (Source and timestamps, no eventTime): the same
+		// shape client-go's recorder writes for the operator's other
+		// events, and the shape `kubectl get events` reads.
+		Source:         corev1.EventSource{Component: "retained-claims-sweep"},
+		FirstTimestamp: now,
+		LastTimestamp:  now,
+		Count:          1,
 	}
 	if err := s.Create(ctx, event); err != nil {
 		log.Error(err, "Failed to record the retained-claim sweep event", "claim",
