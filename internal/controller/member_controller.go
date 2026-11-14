@@ -552,6 +552,11 @@ func (r *MemberReconciler) updateStatus(ctx context.Context, member *memberv1alp
 			status.NodeName = pod.Spec.NodeName
 			status.NodeIP = pod.Status.HostIP
 		}
+		// The pod IP is NOT kept while the pod is gone: it names exactly
+		// one pod, and the serving certificate that carries it (#42,
+		// ND12) must not keep certifying the address of a pod that no
+		// longer exists.
+		status.PodIP = pod.Status.PodIP
 	}
 	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
 		Type:               "PodRunning",
@@ -608,7 +613,7 @@ func (r *MemberReconciler) freshReader() client.Reader {
 func statusEqual(a, b memberv1alpha1.MemberStatus) bool {
 	if a.PodName != b.PodName || a.Image != b.Image || a.ObservedGeneration != b.ObservedGeneration ||
 		a.ClientNodePort != b.ClientNodePort || a.PeerNodePort != b.PeerNodePort ||
-		a.NodeName != b.NodeName || a.NodeIP != b.NodeIP {
+		a.NodeName != b.NodeName || a.NodeIP != b.NodeIP || a.PodIP != b.PodIP {
 		return false
 	}
 	ca := meta.FindStatusCondition(a.Conditions, "PodRunning")
