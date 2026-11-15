@@ -46,6 +46,14 @@ const (
 	// host path.
 	dataCleanupFinalizer = "etcd-multicluster.managed.openshift.io/data-cleanup"
 
+	// annRetainedFor and annRetainedAt mark a claim retained through its
+	// Member's deletion (#42): retained-for carries the Member's
+	// <namespace>/<name> — the identity the successor Member that adopts
+	// the claim will carry — and retained-at the retention time, which the
+	// retention sweep reads to collect a claim no successor ever adopted.
+	annRetainedFor = "etcd-multicluster.managed.openshift.io/retained-for"
+	annRetainedAt  = "etcd-multicluster.managed.openshift.io/retained-at"
+
 	// cleanupTimeout bounds the wait for the cleaner pod. Cleanup is best
 	// effort: a node that is down must not block the Member — and with it
 	// the namespace, and the Dataplane's finalizer — forever. A rejoining
@@ -154,7 +162,9 @@ func cleanupNode(m *memberv1alpha1.Member) string {
 // finalize runs while the Member is being deleted: stop the member pod
 // (nothing may write the data dir during the wipe), wipe the data from the
 // node with a cleaner pod — or, for a PVC-backed member, delete its claims
-// — then release the Member. It never recreates the member pod.
+// — then release the Member. A member whose spec.retainData latch is set
+// keeps its data instead (see step 2), so a successor Member of the same
+// name can restart on it. It never recreates the member pod.
 func (r *MemberReconciler) finalize(ctx context.Context, m *memberv1alpha1.Member) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
@@ -180,7 +190,32 @@ func (r *MemberReconciler) finalize(ctx context.Context, m *memberv1alpha1.Membe
 		return ctrl.Result{}, err
 	}
 
-	// 2. A PVC-backed member's data is a claim, not a host path: delete the
+	// 2. Retention (#42): the control operator set spec.retainData
+	// immediately before deleting this member, so the data must outlive it.
+	// A PVC-backed member's claims are stripped of their owner references
+	// (garbage collection would otherwise delete them with the Member) and
+	// annotated for the successor and the sweep; a hostPath member's data
+	// directory is simply left on its node — no cleaner pod. Either way a
+	// DataRetained event is recorded and the Member is released.
+	if m.Spec.RetainData {
+		if memberPVCBacked(m) {
+			if err := r.retainMemberPVCs(ctx, m); err != nil {
+				return ctrl.Result{}, err
+			}
+			r.record(m, "Normal", "DataRetained", fmt.Sprintf(
+				"Retained member PVCs %s for successor %s/%s",
+				strings.Join(retainedClaimNames(m), ", "), m.Namespace, m.Name))
+		} else if node := cleanupNode(m); node != "" {
+			r.record(m, "Normal", "DataRetained", fmt.Sprintf(
+				"Retained member data %s on node %s", memberDataDirOf(m), node))
+		} else {
+			r.record(m, "Normal", "DataRetained", fmt.Sprintf(
+				"Retained member data %s", memberDataDirOf(m)))
+		}
+		return r.release(ctx, m)
+	}
+
+	// 3. A PVC-backed member's data is a claim, not a host path: delete the
 	// claims and release. No cleaner pod and no root — the node holds
 	// nothing of the member's, so there is nothing to look up there either.
 	// The claim's volume is reclaimed asynchronously by the storage layer,
@@ -196,7 +231,7 @@ func (r *MemberReconciler) finalize(ctx context.Context, m *memberv1alpha1.Membe
 		return r.release(ctx, m)
 	}
 
-	// 3. A member whose pod never ran has no data on any node, and a node
+	// 4. A member whose pod never ran has no data on any node, and a node
 	// that no longer exists took its data with it.
 	nodeName := cleanupNode(m)
 	if nodeName == "" {
@@ -212,7 +247,7 @@ func (r *MemberReconciler) finalize(ctx context.Context, m *memberv1alpha1.Membe
 		return ctrl.Result{}, err
 	}
 
-	// 4. The cleaner pod.
+	// 5. The cleaner pod.
 	key := types.NamespacedName{Namespace: r.cleanupNamespace(m), Name: cleanupPodName(m)}
 	var cleaner corev1.Pod
 	err = r.Get(ctx, key, &cleaner)
@@ -274,6 +309,58 @@ func (r *MemberReconciler) deleteMemberPVCs(ctx context.Context, m *memberv1alph
 			},
 		}
 		if err := r.Delete(ctx, pvc); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+// retainedClaimNames lists the claim names retention annotates, for the
+// DataRetained event.
+func retainedClaimNames(m *memberv1alpha1.Member) []string {
+	names := make([]string, 0, len(m.Spec.VolumeClaimTemplates))
+	for i := range m.Spec.VolumeClaimTemplates {
+		names = append(names, pvcName(m, m.Spec.VolumeClaimTemplates[i].Name))
+	}
+	return names
+}
+
+// retainMemberPVCs keeps the member's data claims alive through the
+// Member's deletion (#42). Per claim: the owner references are cleared —
+// garbage collection would otherwise delete the claim once the Member is
+// gone — and the retention annotations are set, so the successor Member of
+// the same name can adopt the claim (ensurePVCs) and the retention sweep
+// can collect it if no successor ever comes. The patch carries the claim's
+// resource version (optimistic lock), so a claim recreated under the same
+// name is never annotated by mistake. A claim whose deletion was already
+// requested cannot be rescued and is skipped.
+func (r *MemberReconciler) retainMemberPVCs(ctx context.Context, m *memberv1alpha1.Member) error {
+	retainedAt := time.Now().UTC().Format(time.RFC3339)
+	for i := range m.Spec.VolumeClaimTemplates {
+		var claim corev1.PersistentVolumeClaim
+		key := types.NamespacedName{
+			Namespace: m.Namespace,
+			Name:      pvcName(m, m.Spec.VolumeClaimTemplates[i].Name),
+		}
+		err := r.Get(ctx, key, &claim)
+		if apierrors.IsNotFound(err) {
+			continue // the member never got its claim; nothing to retain
+		}
+		if err != nil {
+			return err
+		}
+		if !claim.DeletionTimestamp.IsZero() {
+			continue // a delete already requested cannot be taken back
+		}
+		base := claim.DeepCopy()
+		if claim.Annotations == nil {
+			claim.Annotations = map[string]string{}
+		}
+		claim.Annotations[annRetainedFor] = m.Namespace + "/" + m.Name
+		claim.Annotations[annRetainedAt] = retainedAt
+		claim.OwnerReferences = nil
+		if err := r.Patch(ctx, &claim, client.MergeFromWithOptions(base,
+			client.MergeFromWithOptimisticLock{})); client.IgnoreNotFound(err) != nil {
 			return err
 		}
 	}

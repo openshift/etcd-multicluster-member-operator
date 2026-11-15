@@ -271,6 +271,32 @@ func TestValidateUpdate(t *testing.T) {
 			})
 		})
 	})
+
+	t.Run("retention latch", func(t *testing.T) {
+		t.Run("admits setting the latch", func(t *testing.T) {
+			oldM, newM := liveMember(), liveMember()
+			newM.Spec.RetainData = true
+			if _, err := validator.ValidateUpdate(ctx, oldM, newM); err != nil {
+				t.Errorf("expected setting retainData to be admitted, got %v", err)
+			}
+		})
+		t.Run("admits an unchanged latch, either way", func(t *testing.T) {
+			off, on := liveMember(), liveMember()
+			on.Spec.RetainData = true
+			if _, err := validator.ValidateUpdate(ctx, off, off.DeepCopy()); err != nil {
+				t.Errorf("expected an unset latch to stay admitted, got %v", err)
+			}
+			if _, err := validator.ValidateUpdate(ctx, on, on.DeepCopy()); err != nil {
+				t.Errorf("expected a set latch to stay admitted, got %v", err)
+			}
+		})
+		t.Run("rejects clearing the latch", func(t *testing.T) {
+			oldM, newM := liveMember(), liveMember()
+			oldM.Spec.RetainData = true
+			_, err := validator.ValidateUpdate(ctx, oldM, newM)
+			rejected(t, err, "spec.retainData", "one-way latch")
+		})
+	})
 }
 
 func TestValidateDelete(t *testing.T) {

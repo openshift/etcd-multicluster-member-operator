@@ -29,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
@@ -114,8 +115,9 @@ var _ = Describe("Member NodePort Services", func() {
 		return &cm, err
 	}
 	// schedule stands in for the scheduler and kubelet, which envtest lacks:
-	// it binds the pod to the node and reports the node IP as the pod's hostIP.
-	schedule := func(m *memberv1alpha1.Member, node, hostIP string) {
+	// it binds the pod to the node and reports the node IP as the pod's
+	// hostIP and its pod IP as status.podIP.
+	schedule := func(m *memberv1alpha1.Member, node, hostIP, podIP string) {
 		pod, err := getPod(m)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(k8sClient.SubResource("binding").Create(ctx, pod, &corev1.Binding{
@@ -125,6 +127,7 @@ var _ = Describe("Member NodePort Services", func() {
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}, pod)).To(Succeed())
 		pod.Status.Phase = corev1.PodRunning
 		pod.Status.HostIP = hostIP
+		pod.Status.PodIP = podIP
 		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
 	}
 
@@ -181,7 +184,7 @@ var _ = Describe("Member NodePort Services", func() {
 		podUID := pod.UID
 
 		By("reporting the scheduled pod's node and IP")
-		schedule(m, "np-node-a", "10.89.0.9")
+		schedule(m, "np-node-a", "10.89.0.9", "10.244.0.9")
 		reconcileOnce(m)
 		live := getMember(m)
 		Expect(live.Status.NodeName).To(Equal("np-node-a"))
@@ -206,12 +209,46 @@ var _ = Describe("Member NodePort Services", func() {
 		Expect(pod.UID).To(Equal(podUID), "adoption must not recreate the pod it adopts the node of")
 	})
 
+	It("reports the scheduled pod's IP and clears it while no pod is scheduled (#42, ND12)", func() {
+		m := newNodePortMember("np-podip", false)
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		DeferCleanup(func() { cleanup(m) })
+		reconcileOnce(m)
+
+		By("carrying the pod IP next to the node IP once the pod is scheduled")
+		schedule(m, "np-node-b", "10.89.0.9", "10.244.0.33")
+		reconcileOnce(m)
+		live := getMember(m)
+		Expect(live.Status.PodIP).To(Equal("10.244.0.33"))
+		Expect(live.Status.NodeName).To(Equal("np-node-b"))
+		Expect(live.Status.NodeIP).To(Equal("10.89.0.9"))
+
+		By("following the pod IP alone when the pod reports a new one")
+		pod, err := getPod(m)
+		Expect(err).NotTo(HaveOccurred())
+		pod.Status.PodIP = "10.244.0.34"
+		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+		reconcileOnce(m)
+		Expect(getMember(m).Status.PodIP).To(Equal("10.244.0.34"))
+
+		By("clearing the pod IP once the pod is gone, keeping the last node")
+		pod, err = getPod(m)
+		Expect(err).NotTo(HaveOccurred())
+		// Grace 0: envtest has no kubelet to finalize a terminating pod.
+		Expect(k8sClient.Delete(ctx, pod, crclient.GracePeriodSeconds(0))).To(Succeed())
+		reconcileOnce(m)
+		live = getMember(m)
+		Expect(live.Status.PodIP).To(BeEmpty(), "a pod IP names exactly one pod; a recreated pod reports a new one")
+		Expect(live.Status.NodeName).To(Equal("np-node-b"), "the node is kept so a recreation reads as pending")
+		Expect(live.Status.NodeIP).To(Equal("10.89.0.9"))
+	})
+
 	It("re-advertises a moved member by rewriting the bootstrap file, not the pod", func() {
 		m := newNodePortMember("np-move", true)
 		Expect(k8sClient.Create(ctx, m)).To(Succeed())
 		DeferCleanup(func() { cleanup(m) })
 		reconcileOnce(m)
-		schedule(m, "np-node", fixtureAddress)
+		schedule(m, "np-node", fixtureAddress, "10.244.0.21")
 		reconcileOnce(m)
 		pod, err := getPod(m)
 		Expect(err).NotTo(HaveOccurred())

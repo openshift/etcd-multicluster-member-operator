@@ -238,6 +238,23 @@ func main() {
 	}
 	// +kubebuilder:scaffold:builder
 
+	// The retained-claim sweep (#42) collects data claims a deleted Member
+	// retained when no successor Member ever adopted them. It runs as a
+	// leader-elected runnable on a direct client, away from the informer
+	// caches: it lists claims cluster-wide on a slow ticker.
+	sweepClient, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		setupLog.Error(err, "Failed to build the retained-claim sweep client")
+		os.Exit(1)
+	}
+	if err := mgr.Add(&controller.RetainedClaimSweep{
+		Client:            sweepClient,
+		OperatorNamespace: operatorNamespace,
+	}); err != nil {
+		setupLog.Error(err, "Failed to add the retained-claim sweep")
+		os.Exit(1)
+	}
+
 	// The admission rules are enforced on the plane itself (#41); the
 	// certificate lifecycle (caBundle patch at start, hourly rotation
 	// check) runs as a manager runnable.

@@ -138,7 +138,7 @@ type MemberReconciler struct {
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=configmaps,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=get;list;watch;create;delete
+// +kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=nodes,verbs=get;list;watch
 // The recorder used here is client-go's EventRecorder, which writes core
 // v1 Events (POST /api/v1/namespaces/<ns>/events) — not events.k8s.io.
@@ -387,8 +387,11 @@ func pvcName(m *memberv1alpha1.Member, claimName string) string {
 // Member so it goes when the Member does (the cleanup finalizer also
 // deletes it explicitly). An existing claim is verified by presence only:
 // its spec is immutable once bound and its storage is the member's data,
-// so this never rewrites it — create-or-verify, never mutate. A hostPath
-// member has no templates and this is a no-op.
+// so this never rewrites it — create-or-verify, never mutate. The one
+// exception is a claim retained for this member by its predecessor (#42):
+// it is adopted — controller reference taken, retention annotations
+// cleared — so the successor runs on the retained data. A hostPath member
+// has no templates and this is a no-op.
 func (r *MemberReconciler) ensurePVCs(ctx context.Context, m *memberv1alpha1.Member) error {
 	for i := range m.Spec.VolumeClaimTemplates {
 		tmpl := &m.Spec.VolumeClaimTemplates[i]
@@ -416,6 +419,23 @@ func (r *MemberReconciler) ensurePVCs(ctx context.Context, m *memberv1alpha1.Mem
 		}
 		if err != nil {
 			return err
+		}
+		// A claim its predecessor retained for this member's identity: take
+		// it back. The retention path cleared the owner references, so the
+		// claim survived the predecessor's deletion; adoption restores the
+		// controller reference and drops the annotations the retention sweep
+		// reads, so an adopted claim is never collected. Only the metadata
+		// changes — the spec and the data it holds are untouched.
+		if existing.Annotations[annRetainedFor] == m.Namespace+"/"+m.Name {
+			base := existing.DeepCopy()
+			if err := controllerutil.SetControllerReference(m, &existing, r.Scheme); err != nil {
+				return err
+			}
+			delete(existing.Annotations, annRetainedFor)
+			delete(existing.Annotations, annRetainedAt)
+			if err := r.Patch(ctx, &existing, client.MergeFrom(base)); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -532,6 +552,11 @@ func (r *MemberReconciler) updateStatus(ctx context.Context, member *memberv1alp
 			status.NodeName = pod.Spec.NodeName
 			status.NodeIP = pod.Status.HostIP
 		}
+		// The pod IP is NOT kept while the pod is gone: it names exactly
+		// one pod, and the serving certificate that carries it (#42,
+		// ND12) must not keep certifying the address of a pod that no
+		// longer exists.
+		status.PodIP = pod.Status.PodIP
 	}
 	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
 		Type:               "PodRunning",
@@ -588,7 +613,7 @@ func (r *MemberReconciler) freshReader() client.Reader {
 func statusEqual(a, b memberv1alpha1.MemberStatus) bool {
 	if a.PodName != b.PodName || a.Image != b.Image || a.ObservedGeneration != b.ObservedGeneration ||
 		a.ClientNodePort != b.ClientNodePort || a.PeerNodePort != b.PeerNodePort ||
-		a.NodeName != b.NodeName || a.NodeIP != b.NodeIP {
+		a.NodeName != b.NodeName || a.NodeIP != b.NodeIP || a.PodIP != b.PodIP {
 		return false
 	}
 	ca := meta.FindStatusCondition(a.Conditions, "PodRunning")
@@ -797,8 +822,10 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32) *
 		"--client-cert-auth=true",
 		// etcd peer mTLS (ADR-0003); --peer-auto-tls prohibited. The peer
 		// listener verifies the client certificate's SANs against the
-		// connection's source address: the Service is Local and the source
-		// is the dialing member's node IP, its certificate's SAN (ADR-0036).
+		// connection's source address: the Service is Local, so the source
+		// is the dialing member's node IP (cross-plane, SNATed) or its own
+		// pod IP (same-plane pod-to-pod) — both certificate SANs (#42,
+		// ND12; ADR-0036).
 		fmt.Sprintf("--peer-cert-file=%s/tls.crt", serverCert),
 		fmt.Sprintf("--peer-key-file=%s/tls.key", serverCert),
 		fmt.Sprintf("--peer-trusted-ca-file=%s/ca.crt", caCertDir),
@@ -809,16 +836,22 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32) *
 	if !dataWiped {
 		wiped = "false"
 	}
+	annotations := map[string]string{
+		dataWipedAnnotation: wiped,
+		memberUIDAnnotation: string(m.UID),
+	}
+	// The replaced-from UID rides along so the join wipe can recognise the
+	// retained data of the Member this one replaces (#42, ND1/ND2).
+	if replacedFrom := m.Annotations[memberv1alpha1.AnnotationReplacedFrom]; replacedFrom != "" {
+		annotations[memberv1alpha1.AnnotationReplacedFrom] = replacedFrom
+	}
 
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      m.Spec.MemberName,
-			Namespace: m.Namespace,
-			Annotations: map[string]string{
-				dataWipedAnnotation: wiped,
-				memberUIDAnnotation: string(m.UID),
-			},
-			Labels: memberLabels(m),
+			Name:        m.Spec.MemberName,
+			Namespace:   m.Namespace,
+			Annotations: annotations,
+			Labels:      memberLabels(m),
 		},
 		Spec: corev1.PodSpec{
 			DNSPolicy:      corev1.DNSClusterFirst,
@@ -951,7 +984,13 @@ func memberAntiAffinity() *corev1.PodAntiAffinity {
 // dir does not carry this Member's UID marker (memberUIDAnnotation): the
 // annotation alone is fixed at pod creation, so a node reboot — which
 // recreates the sandbox and re-runs init containers of the SAME pod — would
-// wipe an initialised member. Every run, wipe or keep, leaves the marker, so
+// wipe an initialised member. The marker of the Member this one replaced
+// (memberv1alpha1.AnnotationReplacedFrom, #42 ND1/ND2) counts as this
+// Member's own: an in-place successor restarts on its predecessor's
+// retained data, and wiping it
+// would break the retention contract (observed live: a patch roll of a
+// member that had joined wiped the retained WAL and the successor could
+// never start again). Every run, wipe or keep, leaves the marker, so
 // restarts, image rolls and node reboots of an initialised member keep its
 // data, including members that predate the marker (their later pods keep
 // and mark).
@@ -962,7 +1001,9 @@ func joinWipeInitContainers(image, clusterState string) []corev1.Container {
 		return nil
 	}
 	cmd := `marker="${MEMBER_DATA_DIR}/` + wipeMarker + `"` +
-		`; if [ "${MEMBER_DATA_WIPED}" != "true" ] && [ "$(cat "${marker}" 2>/dev/null)" != "${MEMBER_UID}" ]; then` +
+		`; if [ "${MEMBER_DATA_WIPED}" != "true" ]` +
+		` && [ "$(cat "${marker}" 2>/dev/null)" != "${MEMBER_UID}" ]` +
+		` && { [ -z "${MEMBER_REPLACED_FROM}" ] || [ "$(cat "${marker}" 2>/dev/null)" != "${MEMBER_REPLACED_FROM}" ]; }; then` +
 		` find "${MEMBER_DATA_DIR}" -mindepth 1 -delete` +
 		` && echo "wiped stale member data in ${MEMBER_DATA_DIR}";` +
 		` else echo "member data already initialized; keeping ${MEMBER_DATA_DIR}"; fi` +
@@ -986,6 +1027,14 @@ func joinWipeInitContainers(image, clusterState string) []corev1.Container {
 				ValueFrom: &corev1.EnvVarSource{
 					FieldRef: &corev1.ObjectFieldSelector{
 						FieldPath: fmt.Sprintf("metadata.annotations['%s']", memberUIDAnnotation),
+					},
+				},
+			},
+			{
+				Name: "MEMBER_REPLACED_FROM",
+				ValueFrom: &corev1.EnvVarSource{
+					FieldRef: &corev1.ObjectFieldSelector{
+						FieldPath: fmt.Sprintf("metadata.annotations['%s']", memberv1alpha1.AnnotationReplacedFrom),
 					},
 				},
 			},

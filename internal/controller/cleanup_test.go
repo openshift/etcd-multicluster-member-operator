@@ -27,6 +27,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
@@ -169,3 +170,104 @@ var _ = Describe("Member deletion", func() {
 func keyOf(m *memberv1alpha1.Member) types.NamespacedName {
 	return types.NamespacedName{Namespace: m.Namespace, Name: m.Name}
 }
+
+var _ = Describe("Member deletion with data retention", func() {
+	ctx := context.Background()
+
+	// deleteRetained drives a Member with the retention latch set through
+	// its finalizer: reconcile once to add the finalizer and create the
+	// world, set the latch, delete, then reconcile until released.
+	deleteRetained := func(m *memberv1alpha1.Member, rec *record.FakeRecorder) {
+		r := &MemberReconciler{
+			Client: k8sClient, Scheme: k8sClient.Scheme(),
+			CleanupNamespace: testNamespace, Recorder: rec,
+		}
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: keyOf(m)})
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, keyOf(m), m)).To(Succeed())
+		m.Spec.RetainData = true
+		Expect(k8sClient.Update(ctx, m)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, m)).To(Succeed())
+
+		deadline := time.Now().Add(20 * time.Second)
+		for {
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: keyOf(m)})
+			Expect(err).NotTo(HaveOccurred())
+			if apierrors.IsNotFound(k8sClient.Get(ctx, keyOf(m), &memberv1alpha1.Member{})) {
+				return
+			}
+			if time.Now().After(deadline) {
+				Fail("Member was not released")
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+
+	// drain empties a fake recorder's events into a slice.
+	drain := func(rec *record.FakeRecorder) []string {
+		var events []string
+		for {
+			select {
+			case e := <-rec.Events:
+				events = append(events, e)
+			default:
+				return events
+			}
+		}
+	}
+
+	It("retains the claims of a PVC-backed member instead of deleting them", func() {
+		m := fixturePVCBackedMember("new")
+		m.Name, m.Namespace, m.Spec.MemberName = "del-retain-pvc", testNamespace, "del-retain-pvc"
+		m.ResourceVersion = ""
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+
+		claimKey := types.NamespacedName{Namespace: testNamespace, Name: "del-retain-pvc-data"}
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, &corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{Namespace: claimKey.Namespace, Name: claimKey.Name}})
+		})
+
+		rec := record.NewFakeRecorder(64)
+		deleteRetained(m, rec)
+
+		var claim corev1.PersistentVolumeClaim
+		Expect(k8sClient.Get(ctx, claimKey, &claim)).To(Succeed(),
+			"a retained claim must survive its member")
+		Expect(claim.DeletionTimestamp).To(BeNil(), "retention must not request the claim's deletion")
+		Expect(claim.OwnerReferences).To(BeEmpty(),
+			"a retained claim must not follow its member into deletion")
+		Expect(claim.Annotations[annRetainedFor]).To(Equal(testNamespace+"/del-retain-pvc"),
+			"the claim names the identity its successor will carry")
+		retainedAt, err := time.Parse(time.RFC3339, claim.Annotations[annRetainedAt])
+		Expect(err).NotTo(HaveOccurred(), "retained-at is RFC3339")
+		Expect(retainedAt).To(BeTemporally("~", time.Now(), time.Minute))
+
+		events := drain(rec)
+		Expect(events).To(ContainElement(ContainSubstring("DataRetained")))
+		Expect(events).To(ContainElement(ContainSubstring("del-retain-pvc-data")),
+			"the event names the retained claims")
+	})
+
+	It("retains a hostPath member's data without a cleaner pod", func() {
+		m := fixtureMember("new")
+		m.Name, m.Namespace, m.Spec.MemberName = "del-retain-host", testNamespace, "del-retain-host"
+		m.ResourceVersion = ""
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+
+		rec := record.NewFakeRecorder(64)
+		deleteRetained(m, rec)
+
+		cleanerKey := types.NamespacedName{Namespace: testNamespace, Name: cleanupPodName(m)}
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, cleanerKey, &corev1.Pod{}))).To(BeTrue(),
+			"a retained hostPath member must not spawn a cleaner pod")
+
+		events := drain(rec)
+		Expect(events).To(ContainElement(ContainSubstring("DataRetained")))
+		Expect(events).To(ContainElement(ContainSubstring(memberDataDirOf(m))),
+			"the event names the retained data path")
+		Expect(events).To(ContainElement(ContainSubstring(m.Spec.Advertisement.NodeName)),
+			"the event names the node holding the data")
+	})
+})

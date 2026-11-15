@@ -189,14 +189,18 @@ var _ = Describe("join wipe of an initialised member (ADR-0036)", func() {
 
 	var dir string
 
-	wipe := func(wiped, uid string) string {
+	wipeWithReplacedFrom := func(wiped, uid, replacedFrom string) string {
 		init := joinWipeInitContainers("img", stateExisting)[0]
 		script := strings.ReplaceAll(init.Command[2], "${MEMBER_DATA_DIR}", dir)
 		cmd := exec.Command("sh", "-ec", script)
-		cmd.Env = append(os.Environ(), "MEMBER_DATA_WIPED="+wiped, "MEMBER_UID="+uid)
+		cmd.Env = append(os.Environ(),
+			"MEMBER_DATA_WIPED="+wiped, "MEMBER_UID="+uid, "MEMBER_REPLACED_FROM="+replacedFrom)
 		out, err := cmd.CombinedOutput()
 		Expect(err).NotTo(HaveOccurred(), string(out))
 		return string(out)
+	}
+	wipe := func(wiped, uid string) string {
+		return wipeWithReplacedFrom(wiped, uid, "")
 	}
 	seed := func() {
 		Expect(os.MkdirAll(filepath.Join(dir, "member", "snap"), 0o700)).To(Succeed())
@@ -236,6 +240,23 @@ var _ = Describe("join wipe of an initialised member (ADR-0036)", func() {
 		Expect(filepath.Join(dir, "member")).NotTo(BeADirectory())
 	})
 
+	It("keeps the retained data of the Member this one replaced (#42, ND1/ND2)", func() {
+		wipe("false", "uid-predecessor") // the predecessor initialised the dir and marked it
+		seed()
+		Expect(wipeWithReplacedFrom("false", memberUID, "uid-predecessor")).To(ContainSubstring("keeping"))
+		Expect(filepath.Join(dir, "member", "snap", "db")).To(BeARegularFile())
+		marker, err := os.ReadFile(filepath.Join(dir, wipeMarker))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(marker)).To(Equal(memberUID), "the successor marks the data as its own")
+	})
+
+	It("wipes data the replaced-from UID does not name", func() {
+		wipe("false", "uid-someone-else")
+		seed()
+		Expect(wipeWithReplacedFrom("false", memberUID, "uid-predecessor")).To(ContainSubstring("wiped stale member data"))
+		Expect(filepath.Join(dir, "member")).NotTo(BeADirectory())
+	})
+
 	It("hands the UID to the init container through the downward API", func() {
 		init := joinWipeInitContainers("img", stateExisting)[0]
 		var env *corev1.EnvVar
@@ -248,5 +269,15 @@ var _ = Describe("join wipe of an initialised member (ADR-0036)", func() {
 		Expect(env.ValueFrom.FieldRef.FieldPath).To(ContainSubstring(memberUIDAnnotation))
 		pod := memberPod(fixtureMember(stateExisting), false, fixtureClientNodePort)
 		Expect(pod.Annotations[memberUIDAnnotation]).To(Equal("uid-cluster1-dp2"))
+	})
+
+	It("stamps the replaced-from UID on the pod for the wipe to read (#42)", func() {
+		m := fixtureMember(stateExisting)
+		m.Annotations = map[string]string{memberv1alpha1.AnnotationReplacedFrom: "uid-predecessor"}
+		pod := memberPod(m, false, fixtureClientNodePort)
+		Expect(pod.Annotations[memberv1alpha1.AnnotationReplacedFrom]).To(Equal("uid-predecessor"))
+
+		plain := memberPod(fixtureMember(stateExisting), false, fixtureClientNodePort)
+		Expect(plain.Annotations).NotTo(HaveKey(memberv1alpha1.AnnotationReplacedFrom), "a member that replaced nothing carries no replaced-from UID")
 	})
 })
