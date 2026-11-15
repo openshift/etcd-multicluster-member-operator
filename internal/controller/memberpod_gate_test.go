@@ -273,11 +273,11 @@ var _ = Describe("join wipe of an initialised member (ADR-0036)", func() {
 
 	It("stamps the replaced-from UID on the pod for the wipe to read (#42)", func() {
 		m := fixtureMember(stateExisting)
-		m.Annotations = map[string]string{annReplacedFrom: "uid-predecessor"}
+		m.Annotations = map[string]string{memberv1alpha1.AnnotationReplacedFrom: "uid-predecessor"}
 		pod := memberPod(m, false, fixtureClientNodePort)
-		Expect(pod.Annotations[annReplacedFrom]).To(Equal("uid-predecessor"))
+		Expect(pod.Annotations[memberv1alpha1.AnnotationReplacedFrom]).To(Equal("uid-predecessor"))
 
 		plain := memberPod(fixtureMember(stateExisting), false, fixtureClientNodePort)
-		Expect(plain.Annotations).NotTo(HaveKey(annReplacedFrom), "a member that replaced nothing carries no replaced-from UID")
+		Expect(plain.Annotations).NotTo(HaveKey(memberv1alpha1.AnnotationReplacedFrom), "a member that replaced nothing carries no replaced-from UID")
 	})
 })
