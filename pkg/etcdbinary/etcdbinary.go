@@ -58,7 +58,7 @@ var versionLine = regexp.MustCompile(`^etcd Version: (\d+\.\d+\.\d+)$`)
 func ParseVersionOutput(out string) (string, bool) {
 	var version string
 	lines := 0
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		if m := versionLine.FindStringSubmatch(line); m != nil {
 			lines++
 			version = m[1]

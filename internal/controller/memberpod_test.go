@@ -25,6 +25,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/pkg/etcdbinary"
 )
 
 const (
@@ -162,23 +163,24 @@ var _ = Describe("memberPod rendering", func() {
 
 	It("renders no wipe init container for a founding member", func() {
 		pod := memberPod(fixtureMember("new"), false, fixtureClientNodePort)
-		Expect(pod.Spec.InitContainers).To(BeEmpty())
+		Expect(pod.Spec.InitContainers).To(HaveLen(1), "only the etcd-version stamp: founders wipe nothing")
+		Expect(pod.Spec.InitContainers[0].Name).To(Equal(etcdVersionContainer))
 	})
 
 	It("renders the one-shot wipe init container for a joining member", func() {
 		m := fixtureMember("existing")
 		pod := memberPod(m, false, fixtureClientNodePort)
-		Expect(pod.Spec.InitContainers).To(HaveLen(1))
-		init := pod.Spec.InitContainers[0]
-		Expect(init.Name).To(Equal("wipe-stale-data"))
-		Expect(init.Image).To(Equal(m.Spec.Image), "the wipe must use the operand image itself")
-		Expect(init.VolumeMounts[0].Name).To(Equal(dataClaimName))
-		Expect(init.Command).To(ContainElement(ContainSubstring("find")))
+		Expect(pod.Spec.InitContainers).To(HaveLen(2))
+		wipe := pod.Spec.InitContainers[1]
+		Expect(wipe.Name).To(Equal("wipe-stale-data"))
+		Expect(wipe.Image).To(Equal(m.Spec.Image), "the wipe must use the operand image itself")
+		Expect(wipe.VolumeMounts[0].Name).To(Equal(dataClaimName))
+		Expect(wipe.Command).To(ContainElement(ContainSubstring("find")))
 		// The wipe decision arrives via the downward API, not the spec.
 		var wiped *corev1.EnvVar
-		for i := range init.Env {
-			if init.Env[i].Name == "MEMBER_DATA_WIPED" {
-				wiped = &init.Env[i]
+		for i := range wipe.Env {
+			if wipe.Env[i].Name == "MEMBER_DATA_WIPED" {
+				wiped = &wipe.Env[i]
 			}
 		}
 		Expect(wiped).NotTo(BeNil())
@@ -190,6 +192,103 @@ var _ = Describe("memberPod rendering", func() {
 		Expect(first.Annotations[dataWipedAnnotation]).To(Equal("false"))
 		later := memberPod(fixtureMember("existing"), true, fixtureClientNodePort)
 		Expect(later.Annotations[dataWipedAnnotation]).To(Equal("true"))
+	})
+
+	Context("the etcd-version init container (#44)", func() {
+		initOf := func(pod *corev1.Pod) corev1.Container {
+			Expect(pod.Spec.InitContainers).NotTo(BeEmpty())
+			return pod.Spec.InitContainers[0]
+		}
+
+		It("runs first for a founding member", func() {
+			pod := memberPod(fixtureMember("new"), false, fixtureClientNodePort)
+			init := initOf(pod)
+			Expect(init.Name).To(Equal(etcdVersionContainer))
+			Expect(pod.Spec.InitContainers).To(HaveLen(1), "a founder has no wipe; the stamp is its only init container")
+		})
+
+		It("runs first for a joining member, ahead of the join wipe", func() {
+			pod := memberPod(fixtureMember("existing"), false, fixtureClientNodePort)
+			init := initOf(pod)
+			Expect(init.Name).To(Equal(etcdVersionContainer), "the stamp measures before the wipe decides")
+			Expect(pod.Spec.InitContainers[1].Name).To(Equal("wipe-stale-data"))
+		})
+
+		It("executes the operand binary and captures the version as its termination message", func() {
+			m := fixtureMember("existing")
+			init := initOf(memberPod(m, false, fixtureClientNodePort))
+			Expect(init.Image).To(Equal(m.Spec.Image), "the stamp measures the operand image itself")
+			Expect(init.Command).To(Equal([]string{etcdbinary.ShBin, "-ec", etcdbinary.EtcdBin + " --version > /dev/termination-log"}))
+			Expect(init.Command).To(Equal(etcdbinary.VersionCommand), "one definition of the measurement, in pkg/etcdbinary")
+			Expect(string(init.TerminationMessagePolicy)).To(Equal("File"), "the message is the file the command writes")
+			Expect(init.VolumeMounts).To(BeEmpty(), "measuring the binary needs no volume")
+			Expect(init.Env).To(BeEmpty())
+			Expect(init.Resources.Requests.Cpu().String()).To(Equal("10m"))
+			Expect(init.Resources.Requests.Memory().String()).To(Equal("32Mi"))
+		})
+	})
+
+	Context("podTemplateHash excludes init containers (#48)", func() {
+		It("does not drift a pod whose only difference is an init container", func() {
+			// The #48 shape: an operator upgrade that changes (or adds)
+			// init containers — the etcd-version stamp, the join wipe —
+			// restarts nothing, because none of it shapes the running
+			// etcd process.
+			pod := memberPod(fixtureMember("existing"), true, fixtureClientNodePort)
+			Expect(pod.Annotations).NotTo(BeNil())
+			tampered := pod.DeepCopy()
+			tampered.Spec.InitContainers = append(tampered.Spec.InitContainers,
+				corev1.Container{Name: "some-future-orchestration", Image: "img"})
+			tampered.Spec.InitContainers[0].Command = []string{etcdbinary.ShBin, "-ec", "true"}
+			Expect(podTemplateHash(tampered)).To(Equal(podTemplateHash(pod)))
+		})
+
+		It("drifts a pod whose etcd container changed", func() {
+			pod := memberPod(fixtureMember("existing"), true, fixtureClientNodePort)
+			tampered := pod.DeepCopy()
+			tampered.Spec.Containers[0].Image = "quay.io/openshift/origin-etcd@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+			Expect(podTemplateHash(tampered)).NotTo(Equal(podTemplateHash(pod)))
+		})
+	})
+
+	Context("podTemplateDriftReason names the drifted area (#48)", func() {
+		It("names the etcd container when the image changed", func() {
+			desired := memberPod(fixtureMember("new"), true, fixtureClientNodePort)
+			drifted := desired.DeepCopy()
+			drifted.Spec.Containers[0].Image = "quay.io/openshift/origin-etcd@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+			Expect(podTemplateDriftReason(drifted, desired)).To(Equal("EtcdContainerChanged"))
+		})
+
+		It("names the volumes when a secret reference changed", func() {
+			desired := memberPod(fixtureMember("new"), true, fixtureClientNodePort)
+			drifted := desired.DeepCopy()
+			drifted.Spec.Volumes[0].Secret.SecretName = "rotated-ca"
+			Expect(podTemplateDriftReason(drifted, desired)).To(Equal("VolumesChanged"))
+		})
+
+		It("falls back to the pod spec for anything else", func() {
+			desired := memberPod(fixtureMember("new"), true, fixtureClientNodePort)
+			drifted := desired.DeepCopy()
+			drifted.Spec.DNSPolicy = corev1.DNSNone
+			Expect(podTemplateDriftReason(drifted, desired)).To(Equal("PodSpecChanged"))
+		})
+
+		It("is not confused by API-server defaulting on the live pod", func() {
+			// A live pod carries defaults the rendered spec does not set
+			// (termination message path, probe thresholds, configMap
+			// defaultMode). They are not drift: a hash mismatch whose
+			// rendered fields all agree — a hash stored by an older
+			// render — must not blame the etcd container.
+			desired := memberPod(fixtureMember("new"), true, fixtureClientNodePort)
+			live := desired.DeepCopy()
+			c := &live.Spec.Containers[0]
+			c.TerminationMessagePath = "/dev/termination-log"
+			c.ImagePullPolicy = corev1.PullIfNotPresent
+			c.ReadinessProbe.SuccessThreshold = 1
+			c.ReadinessProbe.FailureThreshold = 3
+			live.Spec.Volumes[2].ConfigMap.DefaultMode = new(int32)
+			Expect(podTemplateDriftReason(live, desired)).To(Equal("PodSpecChanged"))
+		})
 	})
 
 	It("keeps the rendered spec hash independent of the wipe decision", func() {
@@ -288,10 +387,10 @@ var _ = Describe("memberPod rendering", func() {
 		// claim is mounted at — identical behavior under either backing.
 		m := fixturePVCBackedMember("existing")
 		pod := memberPod(m, false, fixtureClientNodePort)
-		Expect(pod.Spec.InitContainers).To(HaveLen(1))
-		init := pod.Spec.InitContainers[0]
-		Expect(init.VolumeMounts).To(ContainElement(corev1.VolumeMount{Name: dataClaimName, MountPath: memberData}))
-		Expect(init.Env).To(ContainElement(corev1.EnvVar{Name: "MEMBER_DATA_DIR", Value: memberData}))
+		Expect(pod.Spec.InitContainers).To(HaveLen(2))
+		wipe := pod.Spec.InitContainers[1]
+		Expect(wipe.VolumeMounts).To(ContainElement(corev1.VolumeMount{Name: dataClaimName, MountPath: memberData}))
+		Expect(wipe.Env).To(ContainElement(corev1.EnvVar{Name: "MEMBER_DATA_DIR", Value: memberData}))
 	})
 
 	It("renders a stable and backing-specific spec hash", func() {

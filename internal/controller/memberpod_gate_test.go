@@ -31,6 +31,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/pkg/etcdbinary"
 )
 
 const (
@@ -129,7 +130,7 @@ var _ = Describe("member pod before and after address adoption (ADR-0036)", func
 
 		run := func(nodeIP string, wait time.Duration) (stdout string, exited bool) {
 			script := strings.ReplaceAll(gateScript, bootstrapDir, filepath.Join(dir, "bootstrap"))
-			script = strings.ReplaceAll(script, etcdBin, filepath.Join(dir, etcdContainer))
+			script = strings.ReplaceAll(script, etcdbinary.EtcdBin, filepath.Join(dir, etcdContainer))
 			ctx, cancel := context.WithTimeout(context.Background(), wait)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, "sh", "-c", script, gateArgv0, "--name=m1", "--data-dir=/d")

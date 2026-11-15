@@ -35,10 +35,10 @@ import (
 //	sha256:330bdb7c6abfc7d9a06bf1f198ccffa7cb54e809f5b4fe095c7e66c66502e915 → 3.6.16 (V2, tag 5.0)
 //	sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5 → 3.6.16 (V3, tag 5.1)
 var fixtureVersions = map[string]string{
-	"v0-3.5.26.txt":  "3.5.26",
-	"v1-3.6.5.txt":   "3.6.5",
-	"v2-3.6.16.txt":  "3.6.16",
-	"v3-3.6.16.txt":  "3.6.16",
+	"v0-3.5.26.txt": "3.5.26",
+	"v1-3.6.5.txt":  "3.6.5",
+	"v2-3.6.16.txt": "3.6.16",
+	"v3-3.6.16.txt": "3.6.16",
 }
 
 func TestParseVersionOutputRealFixtures(t *testing.T) {

@@ -42,6 +42,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/pkg/etcdbinary"
 )
 
 const (
@@ -64,22 +65,30 @@ const (
 	// attracted to by its adopted node name.
 	hostnameLabel = "kubernetes.io/hostname"
 
-	// podHashAnnotation carries a hash of the rendered pod spec; any drift
-	// (image, ports, TLS refs, probes) triggers restart-in-place.
+	// podHashAnnotation carries a hash of the rendered pod spec. Drift
+	// between it and the live pod is REPORTED (PodTemplateStale) and
+	// resolved by the control operator's coordinated drift roll, never by
+	// an uncoordinated restart; a missing pod is recreated from the
+	// current template (#48, ADR-0042).
 	podHashAnnotation = "etcd-multicluster.managed.openshift.io/pod-template-hash"
 
 	// Mount points and binary paths inside the member pod (OpenShift
-	// etcd image layout, #16: etcd, etcdctl and etcdutl at /usr/bin).
+	// etcd image layout, #16: etcd, etcdctl and etcdutl at /usr/bin). The
+	// etcd and sh paths live in pkg/etcdbinary, the shared
+	// version-measurement contract; etcdctl is used here only.
 	caCertDir  = "/etc/etcd/tls/ca"
 	serverCert = "/etc/etcd/tls/server"
 	memberData = "/var/lib/etcd-member"
-	etcdBin    = "/usr/bin/etcd"
 	etcdctlBin = "/usr/bin/etcdctl"
-	shBin      = "/usr/bin/sh"
 
 	// etcdContainer is the member pod's operand container, and the $0 its
 	// gate script runs under.
 	etcdContainer = "etcd"
+
+	// etcdVersionContainer is the first init container of every member
+	// pod: it measures the operand's etcd version (the pod-start stamp,
+	// #44).
+	etcdVersionContainer = "etcd-version"
 
 	// dataClaimName is the claim template honored today: it is the only
 	// claim the member pod mounts. A wal claim is reserved (#15) and a
@@ -109,10 +118,21 @@ const (
 	// address and the address-bearing flags from it.
 	bootstrapDir = "/etc/etcd/bootstrap"
 
+	// conditionPodRunning reports whether the member pod is running and
+	// ready; its reason distinguishes pending, failed, not-ready and
+	// waiting-on-control states.
+	conditionPodRunning = "PodRunning"
+
 	// Reasons of the PodRunning condition while the member is waiting on the
 	// control operator rather than on the pod.
 	reasonAwaitingBootstrap   = "AwaitingBootstrap"
 	reasonAwaitingReadvertise = "AwaitingReadvertise"
+
+	// conditionPodTemplateStale reports that the rendered pod template no
+	// longer matches the live pod (#48, ADR-0042). The pod keeps serving;
+	// the control operator's coordinated drift roll restarts it, and the
+	// condition clears once the rendered and live specs match again.
+	conditionPodTemplateStale = "PodTemplateStale"
 )
 
 // MemberReconciler reconciles a Member object into one pod-network Pod
@@ -158,8 +178,11 @@ type MemberReconciler struct {
 // etcd does not start until the bootstrap ConfigMap carries an address equal
 // to the pod's own node IP (see gateScript), so the pod waits — it does not
 // crash — for the first adoption and for every re-adoption after a move.
-// Image drift is resolved by delete-and-recreate (restart-in-place: identity
-// and data survive in the hostPath data dir or the data claim; ADR-0017).
+// Rendered-spec drift is reported, never restarted here: a drifted pod keeps
+// serving until the control operator's coordinated drift roll deletes it, and
+// a MISSING pod is recreated from the current template — identity and data
+// survive in the hostPath data dir or the data claim (#48, replacing
+// ADR-0017's uncoordinated restart-in-place; ADR-0042).
 func (r *MemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx).WithValues("member", req.NamespacedName)
 
@@ -236,25 +259,29 @@ func (r *MemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		r.record(&member, "Normal", "PodCreated", fmt.Sprintf("Created member pod %s", podKey.Name))
 		log.Info("Created member Pod", "pod", podKey.Name, "image", member.Spec.Image,
 			"clientNodePort", clientNodePort, "peerNodePort", peerNodePort)
-		return r.updateStatus(ctx, &member, desired, clientNodePort, peerNodePort)
+		return r.updateStatus(ctx, &member, desired, clientNodePort, peerNodePort, "")
 	}
 
-	// Restart-in-place on any rendered-spec drift (image included): same
-	// member identity (data dir), new operand/pod. Deleting the pod is
-	// enough; the next reconcile recreates (ADR-0017).
+	// Rendered-spec drift (image, ports, TLS refs, probes) is reported, not
+	// restarted: the pod keeps serving until the control operator's
+	// coordinated drift roll deletes it — one member at a time, leader
+	// last — and the recreation below lands the new template (#48,
+	// ADR-0042). Init-container churn never reaches here: the hash
+	// excludes it (podTemplateHash).
 	desired := memberPod(&member, member.Status.PodName != "", clientNodePort)
+	staleReason := ""
 	if pod.Annotations[podHashAnnotation] != podTemplateHash(desired) {
-		if err := r.Delete(ctx, &pod); err != nil {
-			log.Error(err, "Failed to delete member Pod for update", "pod", podKey.Name)
-			return ctrl.Result{}, err
+		staleReason = podTemplateDriftReason(&pod, desired)
+		if c := meta.FindStatusCondition(member.Status.Conditions, conditionPodTemplateStale); c == nil || c.Reason != staleReason {
+			r.record(&member, "Warning", "PodTemplateStale", fmt.Sprintf(
+				"Rendered pod template differs from the running pod (%s); waiting for the control operator's coordinated restart",
+				staleReason))
 		}
-		r.record(&member, "Normal", "PodRecreating",
-			fmt.Sprintf("Deleted pod for spec update (image %s)", member.Spec.Image))
-		log.Info("Deleted member Pod for spec update", "pod", podKey.Name, "image", member.Spec.Image)
-		return ctrl.Result{}, nil
+		log.Info("Member pod template is stale", "pod", podKey.Name, "area", staleReason,
+			"image", member.Spec.Image)
 	}
 
-	return r.updateStatus(ctx, &member, &pod, clientNodePort, peerNodePort)
+	return r.updateStatus(ctx, &member, &pod, clientNodePort, peerNodePort, staleReason)
 }
 
 // memberLabels are the labels shared by the member pod and its Service
@@ -454,16 +481,24 @@ func serviceNodePorts(svc *corev1.Service) (clientPort, peerPort int32) {
 	return clientPort, peerPort
 }
 
-// podTemplateHash fingerprints the rendered pod spec for drift detection.
+// driftSpec is the pod spec as drift detection sees it: the rendered spec
+// with the areas that must not restart a member removed.
+//
+// The init containers are excluded (#48, ADR-0042): they are orchestration
+// — the etcd-version stamp (#44), the join wipe (#16) — and never shape
+// the running etcd process, so changing them must restart nothing. The
+// hash landing the stamp on a standing fleet is a non-event, and the same
+// holds for any future init-level change.
 //
 // The scheduling constraints derived from the adopted node (the hostPath
 // hostname pin and the PVC preferred node affinity) are left out: they only
 // take effect on a pod created after adoption, and the pod that existed
 // before adoption is already on the node being adopted. Hashing them would
-// delete and recreate every member's pod at its first adoption and at every
+// report drift on every member at its first adoption and at every
 // re-advertise, for nothing — the node cannot change under a running pod.
-func podTemplateHash(pod *corev1.Pod) string {
+func driftSpec(pod *corev1.Pod) *corev1.PodSpec {
 	spec := pod.Spec.DeepCopy()
+	spec.InitContainers = nil
 	delete(spec.NodeSelector, hostnameLabel)
 	if len(spec.NodeSelector) == 0 {
 		spec.NodeSelector = nil
@@ -471,7 +506,14 @@ func podTemplateHash(pod *corev1.Pod) string {
 	if spec.Affinity != nil {
 		spec.Affinity.NodeAffinity = nil
 	}
-	b, err := json.Marshal(spec)
+	return spec
+}
+
+// podTemplateHash fingerprints driftSpec of the rendered pod: two pods
+// whose process-shaping specs are equal hash equal, and any drift between
+// the rendered and the live spec shows as a hash mismatch.
+func podTemplateHash(pod *corev1.Pod) string {
+	b, err := json.Marshal(driftSpec(pod))
 	if err != nil {
 		// Marshal of a well-formed PodSpec cannot fail; fall back to a
 		// constant so drift is still detected (hash never matches).
@@ -479,6 +521,97 @@ func podTemplateHash(pod *corev1.Pod) string {
 	}
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:8])
+}
+
+// podTemplateDriftReason names the area of the rendered pod spec that
+// differs from the live pod. It is the reason of the PodTemplateStale
+// condition, so the control operator's drift roll and the on-call read
+// what changed without diffing the specs themselves. Called only on a
+// hash mismatch, so at least one area differs.
+//
+// The comparison covers only the fields memberPod renders. The API
+// server defaults the rest on a created pod (termination message, image
+// pull policy, probe thresholds, configMap defaultMode), so comparing
+// the full live objects would report drift that is only defaulting.
+func podTemplateDriftReason(live, desired *corev1.Pod) string {
+	if !renderedContainersEqual(live.Spec.Containers, desired.Spec.Containers) {
+		return "EtcdContainerChanged"
+	}
+	if !renderedVolumesEqual(live.Spec.Volumes, desired.Spec.Volumes) {
+		return "VolumesChanged"
+	}
+	return "PodSpecChanged"
+}
+
+// renderedContainer keeps the etcd container fields memberPod renders;
+// everything else on a live container is API-server defaulting.
+func renderedContainer(c corev1.Container) corev1.Container {
+	out := corev1.Container{
+		Name:         c.Name,
+		Image:        c.Image,
+		Command:      c.Command,
+		Args:         c.Args,
+		Env:          c.Env,
+		VolumeMounts: c.VolumeMounts,
+		Resources:    c.Resources,
+	}
+	if c.ReadinessProbe != nil {
+		// The thresholds are defaulted; the handler and the timings the
+		// renderer sets are not.
+		out.ReadinessProbe = &corev1.Probe{
+			ProbeHandler:   c.ReadinessProbe.ProbeHandler,
+			PeriodSeconds:  c.ReadinessProbe.PeriodSeconds,
+			TimeoutSeconds: c.ReadinessProbe.TimeoutSeconds,
+		}
+	}
+	return out
+}
+
+// renderedContainersEqual compares the member pod's containers by their
+// rendered fields.
+func renderedContainersEqual(a, b []corev1.Container) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !equality.Semantic.DeepEqual(renderedContainer(a[i]), renderedContainer(b[i])) {
+			return false
+		}
+	}
+	return true
+}
+
+// renderedVolume keeps the volume identity memberPod renders; the
+// sources' remaining fields are API-server defaulting.
+func renderedVolume(v corev1.Volume) corev1.Volume {
+	out := corev1.Volume{Name: v.Name}
+	switch {
+	case v.Secret != nil:
+		out.Secret = &corev1.SecretVolumeSource{SecretName: v.Secret.SecretName, Items: v.Secret.Items}
+	case v.ConfigMap != nil:
+		out.ConfigMap = &corev1.ConfigMapVolumeSource{
+			LocalObjectReference: v.ConfigMap.LocalObjectReference, Items: v.ConfigMap.Items}
+	case v.PersistentVolumeClaim != nil:
+		out.PersistentVolumeClaim = &corev1.PersistentVolumeClaimVolumeSource{
+			ClaimName: v.PersistentVolumeClaim.ClaimName, ReadOnly: v.PersistentVolumeClaim.ReadOnly}
+	case v.HostPath != nil:
+		out.HostPath = &corev1.HostPathVolumeSource{Path: v.HostPath.Path, Type: v.HostPath.Type}
+	}
+	return out
+}
+
+// renderedVolumesEqual compares the member pod's volumes by their
+// rendered identity.
+func renderedVolumesEqual(a, b []corev1.Volume) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !equality.Semantic.DeepEqual(renderedVolume(a[i]), renderedVolume(b[i])) {
+			return false
+		}
+	}
+	return true
 }
 
 // record emits an event unless no recorder is configured (unit tests).
@@ -506,10 +639,40 @@ func podReady(pod *corev1.Pod) bool {
 	return false
 }
 
-func (r *MemberReconciler) updateStatus(ctx context.Context, member *memberv1alpha1.Member,
-	pod *corev1.Pod, clientNodePort, peerNodePort int32) (ctrl.Result, error) {
+// podEtcdVersion reads the pod-start stamp: the etcd-version init
+// container's termination message, parsed (#44). The second return is
+// true when the init container exited 0 but its output did not parse —
+// the version is unknown, not absent, and the caller reports it.
+func podEtcdVersion(pod *corev1.Pod) (version string, unreadable bool) {
+	for i := range pod.Status.InitContainerStatuses {
+		s := &pod.Status.InitContainerStatuses[i]
+		if s.Name != etcdVersionContainer {
+			continue
+		}
+		if s.State.Terminated == nil || s.State.Terminated.ExitCode != 0 {
+			// Not finished, or failed outright: the version is not
+			// measured yet (a failed init container keeps the pod from
+			// starting at all — the fail-closed shape).
+			return "", false
+		}
+		version, ok := etcdbinary.ParseVersionOutput(s.State.Terminated.Message)
+		if !ok {
+			return "", true
+		}
+		return version, false
+	}
+	return "", false
+}
 
-	conditionStatus, reason, message := metav1.ConditionTrue, "PodRunning", "Member pod is running and ready"
+// updateStatus stamps the observed state onto the Member: the pod's
+// address fields, the etcd version its init container measured, and the
+// PodRunning and PodTemplateStale conditions. staleReason is empty when
+// the live pod matches the rendered template; otherwise it names the
+// drifted area and the PodTemplateStale condition is set.
+func (r *MemberReconciler) updateStatus(ctx context.Context, member *memberv1alpha1.Member,
+	pod *corev1.Pod, clientNodePort, peerNodePort int32, staleReason string) (ctrl.Result, error) {
+
+	conditionStatus, reason, message := metav1.ConditionTrue, conditionPodRunning, "Member pod is running and ready"
 	switch {
 	case pod == nil:
 		conditionStatus, reason, message = metav1.ConditionFalse, "PodStarting",
@@ -557,14 +720,37 @@ func (r *MemberReconciler) updateStatus(ctx context.Context, member *memberv1alp
 		// ND12) must not keep certifying the address of a pod that no
 		// longer exists.
 		status.PodIP = pod.Status.PodIP
+		// The etcd version is NOT kept either (same lifecycle as the pod
+		// IP): the stamp certifies one pod's binary, and a pod that has
+		// not finished its etcd-version init container has not been
+		// measured yet (#44).
+		version, unreadable := podEtcdVersion(pod)
+		status.EtcdVersion = version
+		if unreadable {
+			// The init container exited 0 but its output does not parse.
+			// The stamp stays empty — unknown, never guessed — and the
+			// event says why. Emitted on every pass that sees the output;
+			// the recorder aggregates repeats.
+			r.record(member, "Warning", "EtcdVersionUnreadable",
+				"The etcd-version init container terminated successfully but its output did not parse")
+		}
 	}
 	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
-		Type:               "PodRunning",
+		Type:               conditionPodRunning,
 		Status:             conditionStatus,
 		Reason:             reason,
 		Message:            message,
 		ObservedGeneration: member.Generation,
 	})
+	if staleReason != "" {
+		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+			Type:               conditionPodTemplateStale,
+			Status:             metav1.ConditionTrue,
+			Reason:             staleReason,
+			Message:            "The rendered pod template differs from the running pod; the pod keeps serving until the control operator's coordinated drift roll restarts it",
+			ObservedGeneration: member.Generation,
+		})
+	}
 
 	if statusEqual(member.Status, status) {
 		return ctrl.Result{}, nil
@@ -613,15 +799,21 @@ func (r *MemberReconciler) freshReader() client.Reader {
 func statusEqual(a, b memberv1alpha1.MemberStatus) bool {
 	if a.PodName != b.PodName || a.Image != b.Image || a.ObservedGeneration != b.ObservedGeneration ||
 		a.ClientNodePort != b.ClientNodePort || a.PeerNodePort != b.PeerNodePort ||
-		a.NodeName != b.NodeName || a.NodeIP != b.NodeIP || a.PodIP != b.PodIP {
+		a.NodeName != b.NodeName || a.NodeIP != b.NodeIP || a.PodIP != b.PodIP ||
+		a.EtcdVersion != b.EtcdVersion {
 		return false
 	}
-	ca := meta.FindStatusCondition(a.Conditions, "PodRunning")
-	cb := meta.FindStatusCondition(b.Conditions, "PodRunning")
-	if ca == nil || cb == nil {
-		return ca == cb
+	for _, t := range []string{conditionPodRunning, conditionPodTemplateStale} {
+		ca := meta.FindStatusCondition(a.Conditions, t)
+		cb := meta.FindStatusCondition(b.Conditions, t)
+		if (ca == nil) != (cb == nil) {
+			return false
+		}
+		if ca != nil && (ca.Status != cb.Status || ca.Reason != cb.Reason) {
+			return false
+		}
 	}
-	return ca.Status == cb.Status && ca.Reason == cb.Reason
+	return true
 }
 
 // bootstrapReady reports whether the member has what etcd needs to start: an
@@ -734,7 +926,7 @@ while IFS= read -r flag; do
   if [ -n "$flag" ]; then set -- "$@" "$flag"; fi
 done < "$dir/flags"
 echo "starting etcd on $want"
-exec ` + etcdBin + ` "$@"`
+exec ` + etcdbinary.EtcdBin + ` "$@"`
 
 // memberPod renders the desired member pod: bare (no workload controller),
 // pod-network, mTLS on both listeners (ADR-0003), with the standard
@@ -854,10 +1046,13 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32) *
 			Labels:      memberLabels(m),
 		},
 		Spec: corev1.PodSpec{
-			DNSPolicy:      corev1.DNSClusterFirst,
-			NodeSelector:   nodeSelector,
-			Affinity:       &corev1.Affinity{NodeAffinity: nodeAffinity, PodAntiAffinity: memberAntiAffinity()},
-			InitContainers: joinWipeInitContainers(m.Spec.Image, clusterState),
+			DNSPolicy:    corev1.DNSClusterFirst,
+			NodeSelector: nodeSelector,
+			Affinity:     &corev1.Affinity{NodeAffinity: nodeAffinity, PodAntiAffinity: memberAntiAffinity()},
+			// The etcd-version stamp is the FIRST init container, before
+			// the join wipe, for founders and joiners alike (#44).
+			InitContainers: append([]corev1.Container{etcdVersionInit(m.Spec.Image)},
+				joinWipeInitContainers(m.Spec.Image, clusterState)...),
 			Volumes: []corev1.Volume{
 				{
 					Name: "ca",
@@ -895,7 +1090,7 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32) *
 			Containers: []corev1.Container{{
 				Name:    etcdContainer,
 				Image:   m.Spec.Image,
-				Command: []string{shBin, "-c", gateScript, etcdContainer},
+				Command: []string{etcdbinary.ShBin, "-c", gateScript, etcdContainer},
 				Args:    etcdArgs,
 				Env: []corev1.EnvVar{
 					{Name: "ETCDCTL_API", Value: "3"},
@@ -922,7 +1117,7 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32) *
 							// in the SANs. The pod does not carry the address,
 							// so the probe reads the node IP the gate compared
 							// it with.
-							Command: []string{shBin, "-c", fmt.Sprintf(
+							Command: []string{etcdbinary.ShBin, "-c", fmt.Sprintf(
 								`exec %s --endpoints="https://${NODE_IP}:%d" --cacert=%s/ca.crt --cert=%s/tls.crt --key=%s/tls.key endpoint health`,
 								etcdctlBin, clientNodePort, caCertDir, serverCert, serverCert)},
 						},
@@ -970,6 +1165,38 @@ func memberAntiAffinity() *corev1.PodAntiAffinity {
 	}
 }
 
+// etcdVersionInit is the etcd-version stamp (#44, ADR-0042): the FIRST
+// init container of every member pod, founder and joiner alike, ahead of
+// the join wipe. It executes the operand image's own etcd binary with
+// etcdbinary.VersionCommand, so the measured version lands in the
+// container's termination message, where updateStatus reads it without
+// needing pod logs. It mounts no volume and reads nothing from the pod's
+// environment: measuring the binary is its whole job. Init-container
+// changes are excluded from podTemplateHash (#48), so this container
+// lands on a standing fleet without restarting a single member.
+//
+// If `etcd --version` fails — a corrupt or wrong image — the init
+// container crash-loops and the member never starts. That is the intended
+// fail-closed shape: a member whose version cannot be measured is a
+// member that does not run.
+func etcdVersionInit(image string) corev1.Container {
+	return corev1.Container{
+		Name:    etcdVersionContainer,
+		Image:   image,
+		Command: etcdbinary.VersionCommand,
+		// File (the API default, made explicit): the command writes the
+		// version output to /dev/termination-log and that file is the
+		// message updateStatus parses.
+		TerminationMessagePolicy: "File",
+		Resources: corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("10m"),
+				corev1.ResourceMemory: resource.MustParse("32Mi"),
+			},
+		},
+	}
+}
+
 // joinWipeInitContainers renders the one-shot stale-data wipe for
 // joining members (#16; it replaces the busybox cleaner pod the control
 // operator used to schedule on the data planes, closing that #4 shape).
@@ -1011,7 +1238,7 @@ func joinWipeInitContainers(image, clusterState string) []corev1.Container {
 	return []corev1.Container{{
 		Name:    "wipe-stale-data",
 		Image:   image,
-		Command: []string{shBin, "-ec", cmd},
+		Command: []string{etcdbinary.ShBin, "-ec", cmd},
 		Env: []corev1.EnvVar{
 			{Name: "MEMBER_DATA_DIR", Value: memberData},
 			{
