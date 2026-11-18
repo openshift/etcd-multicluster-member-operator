@@ -20,6 +20,11 @@ rules:
     resources: ["nodes"]
     verbs: ["get", "list", "watch"]
   - apiGroups: [""]
+    # Pod create/delete on the planes covers two uses (#44/#48, ADR-0042):
+    # the control operator's etcd-version canary pods, and the coordinated
+    # drift-roll deletions of member pods (the member operator reports
+    # PodTemplateStale; control restarts one member at a time, leader
+    # last, and the member operator's recreate lands the new template).
     resources: ["pods"]
     verbs: ["get", "list", "watch", "create", "delete"]
   - apiGroups: [""]

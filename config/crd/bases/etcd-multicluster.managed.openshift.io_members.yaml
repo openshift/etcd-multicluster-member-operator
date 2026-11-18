@@ -25,6 +25,10 @@ spec:
       jsonPath: .status.image
       name: Image
       type: string
+    - description: etcd version the member's binary reports
+      jsonPath: .status.etcdVersion
+      name: Etcd
+      type: string
     - description: Time since the member was created
       jsonPath: .metadata.creationTimestamp
       name: Age
@@ -627,6 +631,20 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              etcdVersion:
+                description: |-
+                  etcdVersion is the etcd version the member's binary reports,
+                  measured at pod start: the etcd-version init container executes
+                  `etcd --version` from the operand image and the data-plane operator
+                  parses its termination message (#44, ADR-0042). Like podIP it is NOT
+                  retained while the pod is gone or before the init container has
+                  finished — it certifies one pod's binary, not the member — so when
+                  omitted, the running etcd version is unknown and the control
+                  operator falls back to the measured version of the pod's image
+                  digest. It must be between 5 and 32 characters.
+                maxLength: 32
+                minLength: 5
+                type: string
               image:
                 description: |-
                   image is the image the member pod currently runs. It must not be
