@@ -50,6 +50,20 @@ const (
 	fixtureCASecret   = "cluster1-ca"
 	fixtureCertSecret = "cluster1-dp1-tls"
 
+	// fixtureOwnerClusterID is the management cluster's kube-system
+	// Namespace UID and fixtureOwnerUID the owning EtcdCluster's UID in
+	// the projected owner provenance (#53).
+	fixtureOwnerClusterID = "b0f4b7c2-9f0e-4c1d-8a3b-2e5d6f7a8b9c"
+	fixtureOwnerUID       = "d1e5f8a3-0b2c-4d6e-9f1a-3c7b8d9e0f1a"
+	// fixtureOtherUID is a second cluster/owner UID the mutation cases
+	// write; any value but the fixture's own proves the freeze.
+	fixtureOtherUID = "00000000-0000-0000-0000-000000000000"
+	// fixtureOtherQuorum names a second quorum the owner/name cases write.
+	fixtureOtherQuorum = "cluster9"
+
+	// pathOwner is the owner provenance path in rejection messages.
+	pathOwner = "spec.owner"
+
 	// Assertion fragments that recur across the tables.
 	pathQuorumName = "spec.quorumName"
 	pathMemberName = "spec.memberName"
@@ -109,6 +123,18 @@ func dataClaimTemplate() memberv1alpha1.MemberVolumeClaimTemplate {
 	}
 }
 
+// completeOwner is the provenance the control operator stamps on the live
+// Member: the management cluster's kube-system Namespace UID plus the
+// owning EtcdCluster's namespace, name (the quorum) and UID (#53).
+func completeOwner() memberv1alpha1.MemberOwner {
+	return memberv1alpha1.MemberOwner{
+		ClusterID: fixtureOwnerClusterID,
+		Namespace: fixtureQuorum,
+		Name:      fixtureQuorum,
+		UID:       fixtureOwnerUID,
+	}
+}
+
 // rejected asserts the error names the field path and carries the message
 // fragment, so the assertions hold on meaning, not exact wording.
 func rejected(t *testing.T, err error, path, fragment string) {
@@ -134,6 +160,14 @@ func TestValidateCreate(t *testing.T) {
 		}
 	})
 
+	t.Run("accepts the live projected Member with a complete owner", func(t *testing.T) {
+		m := liveMember()
+		m.Spec.Owner = completeOwner()
+		if _, err := validator.ValidateCreate(ctx, m); err != nil {
+			t.Errorf("expected the live Member with an owner to be admitted, got %v", err)
+		}
+	})
+
 	cases := []struct {
 		name     string
 		mutate   func(*memberv1alpha1.Member)
@@ -156,6 +190,16 @@ func TestValidateCreate(t *testing.T) {
 			pathQuorumName, msgRequired},
 		{"memberName empty", func(m *memberv1alpha1.Member) { m.Spec.MemberName = "" },
 			pathMemberName, msgRequired},
+		{"owner.clusterID empty", func(m *memberv1alpha1.Member) { m.Spec.Owner = completeOwner(); m.Spec.Owner.ClusterID = "" },
+			"spec.owner.clusterID", msgRequired},
+		{"owner.namespace empty", func(m *memberv1alpha1.Member) { m.Spec.Owner = completeOwner(); m.Spec.Owner.Namespace = "" },
+			"spec.owner.namespace", msgRequired},
+		{"owner.uid empty", func(m *memberv1alpha1.Member) { m.Spec.Owner = completeOwner(); m.Spec.Owner.UID = "" },
+			"spec.owner.uid", msgRequired},
+		{"owner.name empty", func(m *memberv1alpha1.Member) { m.Spec.Owner = completeOwner(); m.Spec.Owner.Name = "" },
+			"spec.owner.name", "must equal spec.quorumName"},
+		{"owner.name not the quorumName", func(m *memberv1alpha1.Member) { m.Spec.Owner = completeOwner(); m.Spec.Owner.Name = fixtureOtherQuorum },
+			"spec.owner.name", "must equal spec.quorumName"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -269,6 +313,50 @@ func TestValidateUpdate(t *testing.T) {
 					t.Errorf("expected an unchanged PVC member to be admitted, got %v", err)
 				}
 			})
+		})
+	})
+
+	t.Run("owner provenance", func(t *testing.T) {
+		t.Run("accepts an unchanged owner", func(t *testing.T) {
+			oldM, newM := liveMember(), liveMember()
+			oldM.Spec.Owner = completeOwner()
+			newM.Spec.Owner = completeOwner()
+			if _, err := validator.ValidateUpdate(ctx, oldM, newM); err != nil {
+				t.Errorf("expected an unchanged owner to be admitted, got %v", err)
+			}
+		})
+		t.Run("rejects each owner field mutated once", func(t *testing.T) {
+			mutations := []struct {
+				name   string
+				mutate func(*memberv1alpha1.MemberOwner)
+			}{
+				{"clusterID", func(o *memberv1alpha1.MemberOwner) { o.ClusterID = fixtureOtherUID }},
+				{"namespace", func(o *memberv1alpha1.MemberOwner) { o.Namespace = "hub-b" }},
+				{"name", func(o *memberv1alpha1.MemberOwner) { o.Name = fixtureOtherQuorum }},
+				{"uid", func(o *memberv1alpha1.MemberOwner) { o.UID = fixtureOtherUID }},
+			}
+			for _, tc := range mutations {
+				t.Run(tc.name, func(t *testing.T) {
+					oldM, newM := liveMember(), liveMember()
+					oldM.Spec.Owner = completeOwner()
+					newM.Spec.Owner = completeOwner()
+					tc.mutate(&newM.Spec.Owner)
+					_, err := validator.ValidateUpdate(ctx, oldM, newM)
+					rejected(t, err, pathOwner, msgImmutable)
+				})
+			}
+		})
+		t.Run("rejects clearing a set owner", func(t *testing.T) {
+			oldM, newM := liveMember(), liveMember()
+			oldM.Spec.Owner = completeOwner()
+			_, err := validator.ValidateUpdate(ctx, oldM, newM)
+			rejected(t, err, pathOwner, msgImmutable)
+		})
+		t.Run("rejects adding an owner to a Member born without one", func(t *testing.T) {
+			oldM, newM := liveMember(), liveMember()
+			newM.Spec.Owner = completeOwner()
+			_, err := validator.ValidateUpdate(ctx, oldM, newM)
+			rejected(t, err, pathOwner, msgImmutable)
 		})
 	})
 

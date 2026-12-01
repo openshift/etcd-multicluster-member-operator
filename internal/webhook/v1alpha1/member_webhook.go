@@ -59,9 +59,10 @@ func SetupMemberWebhookWithManager(mgr ctrl.Manager) error {
 
 // MemberCustomValidator validates Member resources on the data plane they
 // live on: the projection contract (namespace is the quorum, name is the
-// member, TLS secrets named, ports defaulted), immutability of everything
+// member, TLS secrets named, ports defaulted, a set owner complete and
+// naming the quorum), immutability of everything
 // that pins a member's identity and storage (memberName, quorumName, image,
-// dataDir, volumeClaimTemplates, zone, ports, TLS secret names — changes
+// dataDir, volumeClaimTemplates, zone, ports, TLS secret names, owner — changes
 // roll out through member replacement, ADR-0021/ADR-0032), and the
 // advertisement grammar of ADR-0036: it may be replaced as a whole, never
 // cleared, and always carries both an address and a nodeName. The bootstrap
@@ -129,6 +130,26 @@ func validateProjection(obj *memberv1alpha1.Member) error {
 		errs = append(errs, field.Invalid(field.NewPath("spec", "peerPort"), obj.Spec.PeerPort,
 			"peerPort must not be zero: the API server defaults it to 2380"))
 	}
+	// The owner is either entirely absent or entirely populated (#53): a
+	// partially populated owner names no identifiable EtcdCluster, and the
+	// CRD schema rejects it before the webhook sees it — this check keeps
+	// direct calls on the validator honest.
+	if obj.Spec.Owner != (memberv1alpha1.MemberOwner{}) {
+		ownerPath := field.NewPath("spec", "owner")
+		if obj.Spec.Owner.ClusterID == "" {
+			errs = append(errs, field.Required(ownerPath.Child("clusterID"), "owner.clusterID is required when owner is set"))
+		}
+		if obj.Spec.Owner.Name != obj.Spec.QuorumName {
+			errs = append(errs, field.Invalid(ownerPath.Child("name"), obj.Spec.Owner.Name,
+				fmt.Sprintf("owner.name must equal spec.quorumName %q", obj.Spec.QuorumName)))
+		}
+		if obj.Spec.Owner.Namespace == "" {
+			errs = append(errs, field.Required(ownerPath.Child("namespace"), "owner.namespace is required when owner is set"))
+		}
+		if obj.Spec.Owner.UID == "" {
+			errs = append(errs, field.Required(ownerPath.Child("uid"), "owner.uid is required when owner is set"))
+		}
+	}
 	if len(errs) == 0 {
 		return nil
 	}
@@ -168,6 +189,8 @@ func validateImmutability(oldObj, newObj *memberv1alpha1.Member) error {
 			"the CA secret names the quorum's PKI"},
 		{field.NewPath("spec", "tls", "certSecretName"), oldObj.Spec.TLS.CertSecretName != newObj.Spec.TLS.CertSecretName, newObj.Spec.TLS.CertSecretName,
 			"the certificate secret names the member's PKI"},
+		{field.NewPath("spec", "owner"), oldObj.Spec.Owner != newObj.Spec.Owner, newObj.Spec.Owner,
+			"the owning EtcdCluster identity is fixed for the member's life"},
 	}
 	var errs field.ErrorList
 	for _, f := range immutable {
