@@ -215,6 +215,64 @@ spec:
                 maxLength: 63
                 minLength: 1
                 type: string
+              owner:
+                description: |-
+                  owner identifies the EtcdCluster and management cluster that
+                  projected this Member onto this data plane. Native
+                  metadata.ownerReferences cannot cross clusters — the data plane's
+                  garbage collector resolves them against the local API server and
+                  would treat the remote owner as missing, deleting the Member — so
+                  cross-cluster provenance is carried here instead. When set, every
+                  field must be populated, owner.name must equal spec.quorumName, and
+                  the value is immutable for the life of the Member. When omitted, the
+                  Member carries no cross-cluster provenance.
+
+                  #53 (ADR-0048 in the design repository): the control operator stamps
+                  it at projection time from the owning EtcdCluster and the management
+                  cluster's kube-system Namespace UID; Members born before the field
+                  existed keep it empty and stay valid without it.
+                properties:
+                  clusterID:
+                    description: |-
+                      clusterID is the metadata.uid of the kube-system Namespace on the
+                      management cluster that reconciles the owning EtcdCluster (the
+                      standard Kubernetes cluster-ID convention), identifying the source
+                      cluster without exposing any control-plane network endpoint. It must
+                      not be empty and must be at most 63 characters.
+                    maxLength: 63
+                    minLength: 1
+                    type: string
+                  name:
+                    description: |-
+                      name is the metadata.name of the owning EtcdCluster; it must equal
+                      spec.quorumName. It must not be empty and must be at most 63
+                      characters.
+                    maxLength: 63
+                    minLength: 1
+                    type: string
+                  namespace:
+                    description: |-
+                      namespace is the metadata.namespace of the owning EtcdCluster on its
+                      management cluster. It must not be empty and must be at most 63
+                      characters.
+                    maxLength: 63
+                    minLength: 1
+                    type: string
+                  uid:
+                    description: |-
+                      uid is the metadata.uid of the owning EtcdCluster on its management
+                      cluster, distinguishing incarnations and cross-hub collisions of the
+                      same namespace/name. It must not be empty and must be at most 63
+                      characters.
+                    maxLength: 63
+                    minLength: 1
+                    type: string
+                required:
+                - clusterID
+                - name
+                - namespace
+                - uid
+                type: object
               peerPort:
                 default: 2380
                 description: |-
@@ -549,6 +607,9 @@ spec:
             - quorumName
             - tls
             type: object
+            x-kubernetes-validations:
+            - message: owner.name must equal spec.quorumName
+              rule: '!has(self.owner) || self.owner.name == self.quorumName'
           status:
             description: status defines the observed state of Member
             minProperties: 1

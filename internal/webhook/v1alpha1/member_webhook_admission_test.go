@@ -126,6 +126,92 @@ var _ = Describe("Member admission webhook", func() {
 		Expect(err.Error()).To(ContainSubstring("one-way latch"))
 	})
 
+	It("admits a Member with a complete owner", func() {
+		m := admissionMember("cluster1-owner")
+		m.Spec.Owner = completeOwner()
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+	})
+
+	It("rejects a partially populated owner", func() {
+		// The CRD schema requires all four owner fields, so a partial
+		// owner never survives structural validation.
+		m := admissionMember("cluster1-partial")
+		m.Spec.Owner = completeOwner()
+		m.Spec.Owner.ClusterID = ""
+		err := k8sClient.Create(ctx, m)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("spec.owner.clusterID"))
+	})
+
+	It("rejects an owner name that is not the quorumName", func() {
+		// The CRD's CEL rule enforces owner.name == spec.quorumName before
+		// the webhook runs.
+		m := admissionMember("cluster1-ownname")
+		m.Spec.Owner = completeOwner()
+		m.Spec.Owner.Name = fixtureOtherQuorum
+		err := k8sClient.Create(ctx, m)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("owner.name must equal spec.quorumName"))
+	})
+
+	It("rejects each owner field mutated once", func() {
+		mutations := []struct {
+			name      string
+			mutate    func(*memberv1alpha1.MemberOwner)
+			fragments []string
+		}{
+			{"clusterid", func(o *memberv1alpha1.MemberOwner) { o.ClusterID = fixtureOtherUID },
+				[]string{pathOwner, msgImmutable}},
+			{"namespace", func(o *memberv1alpha1.MemberOwner) { o.Namespace = "hub-b" },
+				[]string{pathOwner, msgImmutable}},
+			{"uid", func(o *memberv1alpha1.MemberOwner) { o.UID = fixtureOtherUID },
+				[]string{pathOwner, msgImmutable}},
+			// A changed name also breaks the CEL quorumName rule, which
+			// fires before the webhook's immutability check.
+			{"name", func(o *memberv1alpha1.MemberOwner) { o.Name = fixtureOtherQuorum },
+				[]string{"owner.name must equal spec.quorumName"}},
+		}
+		for _, tc := range mutations {
+			m := admissionMember("cluster1-ownmut-" + tc.name)
+			m.Spec.Owner = completeOwner()
+			Expect(k8sClient.Create(ctx, m)).To(Succeed())
+			tc.mutate(&m.Spec.Owner)
+			err := k8sClient.Update(ctx, m)
+			Expect(err).To(HaveOccurred(), "mutating owner."+tc.name)
+			for _, fragment := range tc.fragments {
+				Expect(err.Error()).To(ContainSubstring(fragment), "mutating owner."+tc.name)
+			}
+		}
+	})
+
+	It("rejects clearing a set owner", func() {
+		m := admissionMember("cluster1-ownclear")
+		m.Spec.Owner = completeOwner()
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		m.Spec.Owner = memberv1alpha1.MemberOwner{}
+		err := k8sClient.Update(ctx, m)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring(pathOwner))
+		Expect(err.Error()).To(ContainSubstring(msgImmutable))
+	})
+
+	It("rejects adding an owner to a Member born without one", func() {
+		m := admissionMember("cluster1-ownadd")
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		m.Spec.Owner = completeOwner()
+		err := k8sClient.Update(ctx, m)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring(pathOwner))
+		Expect(err.Error()).To(ContainSubstring(msgImmutable))
+	})
+
+	It("admits a re-publish of an unchanged owner", func() {
+		m := admissionMember("cluster1-ownsame")
+		m.Spec.Owner = completeOwner()
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		Expect(k8sClient.Update(ctx, m)).To(Succeed())
+	})
+
 	It("admits delete", func() {
 		m := admissionMember("cluster1-delete")
 		Expect(k8sClient.Create(ctx, m)).To(Succeed())
