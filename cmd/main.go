@@ -129,8 +129,8 @@ func main() {
 		tlsOpts = append(tlsOpts, disableHTTP2)
 	}
 
-	// The operator's own namespace: the member-data cleaner pods and the
-	// webhook's certificate Secret live here.
+	// The operator's own namespace: the webhook's certificate Secret lives
+	// here, and the retained-claim sweep records its events here.
 	podNamespace, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
 	if err != nil {
 		setupLog.Error(err, "Failed to read the operator namespace")
@@ -229,9 +229,8 @@ func main() {
 	}
 
 	if err := (&controller.MemberReconciler{
-		Client:           mgr.GetClient(),
-		Scheme:           mgr.GetScheme(),
-		CleanupNamespace: operatorNamespace,
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "member")
 		os.Exit(1)

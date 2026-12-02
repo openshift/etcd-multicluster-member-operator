@@ -118,8 +118,8 @@ var _ = Describe("Member pod-start version stamp (#44)", func() {
 	reconcileOnce := func(m *memberv1alpha1.Member) {
 		r := &MemberReconciler{
 			Client: k8sClient, Scheme: k8sClient.Scheme(),
-			APIReader: k8sClient, CleanupNamespace: testNamespace,
-			Recorder: recorder,
+			APIReader: k8sClient,
+			Recorder:  recorder,
 		}
 		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: keyOf(m)})
 		Expect(err).NotTo(HaveOccurred())
@@ -250,7 +250,7 @@ var _ = Describe("Member template drift reporting (#48)", func() {
 	reconcileOnce := func(m *memberv1alpha1.Member) {
 		r := &MemberReconciler{
 			Client: k8sClient, Scheme: k8sClient.Scheme(),
-			APIReader: k8sClient, CleanupNamespace: testNamespace,
+			APIReader: k8sClient,
 		}
 		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: keyOf(m)})
 		Expect(err).NotTo(HaveOccurred())
@@ -322,7 +322,7 @@ var _ = Describe("Member template drift reporting (#48)", func() {
 		clientNP := getMember(m).Status.ClientNodePort
 		Expect(k8sClient.Delete(ctx, getPod(m), crclient.GracePeriodSeconds(0))).To(Succeed())
 
-		pod := memberPod(m, true, clientNP).DeepCopy()
+		pod := memberPod(m, true, clientNP, "").DeepCopy()
 		pod.Spec.InitContainers = append(pod.Spec.InitContainers,
 			corev1.Container{Name: "some-future-orchestration", Image: "img"})
 		pod.Annotations[podHashAnnotation] = podTemplateHash(pod)
@@ -348,6 +348,6 @@ var _ = Describe("Member template drift reporting (#48)", func() {
 
 		newPod := getPod(m)
 		Expect(newPod.UID).NotTo(Equal(podUID), "the recreation is how a coordinated restart lands")
-		Expect(newPod.Annotations[podHashAnnotation]).To(Equal(podTemplateHash(memberPod(m, true, getMember(m).Status.ClientNodePort))))
+		Expect(newPod.Annotations[podHashAnnotation]).To(Equal(podTemplateHash(memberPod(m, true, getMember(m).Status.ClientNodePort, ""))))
 	})
 })
