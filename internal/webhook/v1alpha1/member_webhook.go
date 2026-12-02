@@ -25,11 +25,14 @@ import (
 	"context"
 	"fmt"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
@@ -45,9 +48,11 @@ var memberlog = logf.Log.WithName("member-resource")
 // SetupMemberWebhookWithManager registers the webhook for Member in the manager.
 func SetupMemberWebhookWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewWebhookManagedBy(mgr, &memberv1alpha1.Member{}).
-		WithValidator(&MemberCustomValidator{}).
+		WithValidator(&MemberCustomValidator{Reader: mgr.GetAPIReader()}).
 		Complete()
 }
+
+// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get
 
 // The webhook fails closed (failurePolicy Fail) but excludes the
 // operator's own namespace: a broken webhook must never block the
@@ -71,12 +76,24 @@ func SetupMemberWebhookWithManager(mgr ctrl.Manager) error {
 // pending Member, and freezing them would break bootstrap. The retention
 // latch spec.retainData is mutable in one direction only: setting it is
 // admitted, clearing it is rejected (#42).
-type MemberCustomValidator struct{}
+type MemberCustomValidator struct {
+	// Reader reads the plane's Namespace, whose ownership labels carry the
+	// quorum's name now that the namespace itself is named by the fleet
+	// identity (#54, ADR-0049).
+	//
+	// It must be the manager's API reader, never the cached client: a cache
+	// Get starts an informer, which needs list+watch, so a get-only RBAC
+	// leaves it unsynced and the admission call blocks until the API server's
+	// webhook deadline — every Member create fails with a timeout instead of a
+	// verdict. Reading the namespace directly also keeps the plane from
+	// caching every Namespace it can see.
+	Reader client.Reader
+}
 
 // ValidateCreate implements admission.Validator so a webhook will be registered for the type Member.
-func (v *MemberCustomValidator) ValidateCreate(_ context.Context, obj *memberv1alpha1.Member) (admission.Warnings, error) {
+func (v *MemberCustomValidator) ValidateCreate(ctx context.Context, obj *memberv1alpha1.Member) (admission.Warnings, error) {
 	memberlog.Info("Validation for Member upon creation", "name", obj.GetName())
-	return nil, validateProjection(obj)
+	return nil, v.validateProjection(ctx, obj)
 }
 
 // ValidateUpdate implements admission.Validator so a webhook will be registered for the type Member.
@@ -97,18 +114,48 @@ func (v *MemberCustomValidator) ValidateDelete(_ context.Context, obj *memberv1a
 	return nil, nil
 }
 
+// validateNamespaceOwnership checks that a Member sits in a namespace that
+// belongs to the quorum it names. The namespace is named by the quorum's fleet
+// identity (#54, ADR-0049), so the quorum's own name lives in the namespace's
+// ownership labels, which the control operator stamps when it creates the
+// namespace: quorum-name must equal spec.quorumName, and when the Member
+// carries an owner the quorum-namespace label must agree with it. An
+// unlabelled namespace is refused — that is a namespace nobody projected into,
+// and a Member dropped there was not written by control.
+func (v *MemberCustomValidator) validateNamespaceOwnership(ctx context.Context, obj *memberv1alpha1.Member) *field.Error {
+	path := field.NewPath("spec", "quorumName")
+	if v.Reader == nil {
+		return nil // a validator built without a reader is a create-path unit test
+	}
+	var ns corev1.Namespace
+	if err := v.Reader.Get(ctx, types.NamespacedName{Name: obj.Namespace}, &ns); err != nil {
+		return field.Invalid(path, obj.Spec.QuorumName,
+			fmt.Sprintf("reading namespace %q: %v", obj.Namespace, err))
+	}
+	if got := ns.Labels[memberv1alpha1.LabelQuorumName]; got != obj.Spec.QuorumName {
+		return field.Invalid(path, obj.Spec.QuorumName,
+			fmt.Sprintf("a Member is projected into its quorum's namespace: namespace %q is labelled quorum-name %q", obj.Namespace, got))
+	}
+	if owner := obj.Spec.Owner.Namespace; owner != "" {
+		if got := ns.Labels[memberv1alpha1.LabelQuorumNamespace]; got != owner {
+			return field.Invalid(path, obj.Spec.QuorumName,
+				fmt.Sprintf("namespace %q is labelled quorum-namespace %q, not the owner's %q", obj.Namespace, got, owner))
+		}
+	}
+	return nil
+}
+
 // validateProjection enforces the shape the control operator projects
 // (control-operator/internal/controller/project.go): a Member is created
 // inside its quorum's namespace, named after its member, with the PKI
 // secrets and ports the member pod renders. A Member that violates the
 // shape was not written by control and cannot run.
-func validateProjection(obj *memberv1alpha1.Member) error {
+func (v *MemberCustomValidator) validateProjection(ctx context.Context, obj *memberv1alpha1.Member) error {
 	var errs field.ErrorList
 	if obj.Spec.QuorumName == "" {
 		errs = append(errs, field.Required(field.NewPath("spec", "quorumName"), "quorumName is required"))
-	} else if obj.Namespace != obj.Spec.QuorumName {
-		errs = append(errs, field.Invalid(field.NewPath("spec", "quorumName"), obj.Spec.QuorumName,
-			fmt.Sprintf("a Member is projected into its quorum's namespace: quorumName must equal metadata.namespace %q", obj.Namespace)))
+	} else if err := v.validateNamespaceOwnership(ctx, obj); err != nil {
+		errs = append(errs, err)
 	}
 	if obj.Spec.MemberName == "" {
 		errs = append(errs, field.Required(field.NewPath("spec", "memberName"), "memberName is required"))

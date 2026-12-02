@@ -24,6 +24,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 )
@@ -60,6 +63,9 @@ const (
 	fixtureOtherUID = "00000000-0000-0000-0000-000000000000"
 	// fixtureOtherQuorum names a second quorum the owner/name cases write.
 	fixtureOtherQuorum = "cluster9"
+	// fixtureOtherNamespace is another management namespace, for the owner-label
+	// mismatch case.
+	fixtureOtherNamespace = "hub-b"
 
 	// pathOwner is the owner provenance path in rejection messages.
 	pathOwner = "spec.owner"
@@ -150,6 +156,81 @@ func rejected(t *testing.T, err error, path, fragment string) {
 	}
 }
 
+// TestValidateNamespaceOwnership is the projection rule that replaced
+// "namespace == quorumName" (#54, ADR-0049): the namespace is named by the
+// quorum's fleet identity, so the quorum's name lives in its ownership labels
+// and the webhook checks the Member against those.
+func TestValidateNamespaceOwnership(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := memberv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	nsWith := func(labels map[string]string) *corev1.Namespace {
+		return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "cluster1-1a2b3c4d", Labels: labels}}
+	}
+	validatorFor := func(objs ...client.Object) MemberCustomValidator {
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+		return MemberCustomValidator{Reader: c}
+	}
+	member := func() *memberv1alpha1.Member {
+		m := liveMember()
+		m.Namespace = "cluster1-1a2b3c4d"
+		m.Spec.Owner = completeOwner()
+		return m
+	}
+
+	t.Run("admits a Member in a namespace labelled for its quorum", func(t *testing.T) {
+		v := validatorFor(nsWith(map[string]string{
+			memberv1alpha1.LabelQuorumName:      fixtureQuorum,
+			memberv1alpha1.LabelQuorumNamespace: fixtureQuorum,
+		}))
+		if _, err := v.ValidateCreate(context.Background(), member()); err != nil {
+			t.Errorf("expected the labelled namespace to admit the Member, got %v", err)
+		}
+	})
+
+	t.Run("rejects a namespace labelled for another quorum", func(t *testing.T) {
+		v := validatorFor(nsWith(map[string]string{
+			memberv1alpha1.LabelQuorumName:      fixtureOtherQuorum,
+			memberv1alpha1.LabelQuorumNamespace: fixtureQuorum,
+		}))
+		_, err := v.ValidateCreate(context.Background(), member())
+		if err == nil || !strings.Contains(err.Error(), "labelled quorum-name") {
+			t.Errorf("expected a quorum-name label rejection, got %v", err)
+		}
+	})
+
+	t.Run("rejects an unlabelled namespace", func(t *testing.T) {
+		v := validatorFor(nsWith(nil))
+		_, err := v.ValidateCreate(context.Background(), member())
+		if err == nil || !strings.Contains(err.Error(), "quorum-name") {
+			t.Errorf("expected an unlabelled namespace to be refused, got %v", err)
+		}
+	})
+
+	t.Run("rejects a namespace whose owner label disagrees with spec.owner", func(t *testing.T) {
+		v := validatorFor(nsWith(map[string]string{
+			memberv1alpha1.LabelQuorumName:      fixtureQuorum,
+			memberv1alpha1.LabelQuorumNamespace: fixtureOtherNamespace,
+		}))
+		_, err := v.ValidateCreate(context.Background(), member())
+		if err == nil || !strings.Contains(err.Error(), "not the owner's") {
+			t.Errorf("expected an owner mismatch rejection, got %v", err)
+		}
+	})
+
+	t.Run("rejects a Member whose namespace does not exist", func(t *testing.T) {
+		v := validatorFor()
+		_, err := v.ValidateCreate(context.Background(), member())
+		if err == nil || !strings.Contains(err.Error(), "reading namespace") {
+			t.Errorf("expected a missing-namespace rejection, got %v", err)
+		}
+	})
+}
+
 func TestValidateCreate(t *testing.T) {
 	validator := MemberCustomValidator{}
 	ctx := context.Background()
@@ -174,8 +255,6 @@ func TestValidateCreate(t *testing.T) {
 		path     string
 		fragment string
 	}{
-		{"namespace is not the quorum", func(m *memberv1alpha1.Member) { m.Namespace = "elsewhere" },
-			pathQuorumName, "must equal metadata.namespace"},
 		{"name is not the memberName", func(m *memberv1alpha1.Member) { m.Spec.MemberName = "cluster1-dp9" },
 			pathMemberName, "must equal metadata.name"},
 		{"caSecretName empty", func(m *memberv1alpha1.Member) { m.Spec.TLS.CASecretName = "" },
@@ -331,7 +410,7 @@ func TestValidateUpdate(t *testing.T) {
 				mutate func(*memberv1alpha1.MemberOwner)
 			}{
 				{"clusterID", func(o *memberv1alpha1.MemberOwner) { o.ClusterID = fixtureOtherUID }},
-				{"namespace", func(o *memberv1alpha1.MemberOwner) { o.Namespace = "hub-b" }},
+				{"namespace", func(o *memberv1alpha1.MemberOwner) { o.Namespace = fixtureOtherNamespace }},
 				{"name", func(o *memberv1alpha1.MemberOwner) { o.Name = fixtureOtherQuorum }},
 				{"uid", func(o *memberv1alpha1.MemberOwner) { o.UID = fixtureOtherUID }},
 			}

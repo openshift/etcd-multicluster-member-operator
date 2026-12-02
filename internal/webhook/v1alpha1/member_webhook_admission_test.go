@@ -48,8 +48,16 @@ func admissionMember(name string) *memberv1alpha1.Member {
 
 var _ = Describe("Member admission webhook", func() {
 	BeforeEach(func() {
-		// the quorum namespace Members are projected into
-		err := k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: fixtureQuorum}})
+		// The quorum's namespace: named by the fleet identity (#54, ADR-0049),
+		// labelled with the quorum it belongs to — the webhook checks a Member's
+		// projection against those labels, not against the namespace name.
+		err := k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+			Name: fixtureQuorum,
+			Labels: map[string]string{
+				memberv1alpha1.LabelQuorumName:      fixtureQuorum,
+				memberv1alpha1.LabelQuorumNamespace: fixtureQuorum,
+			},
+		}})
 		if apierrors.IsAlreadyExists(err) {
 			return
 		}
