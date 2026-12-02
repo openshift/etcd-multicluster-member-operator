@@ -95,23 +95,27 @@ const (
 	// member without any template uses the hostPath default.
 	dataClaimName = "data"
 
-	// dataWipedAnnotation steers the joiner's one-shot data-wipe init
-	// container (#16): "false" only on the first pod created for a
+	// dataWipedAnnotation steers the member's one-shot data-wipe init
+	// container (#16, #4): "false" only on the first pod created for a
 	// Member, "true" on every later pod (restarts and image rolls
 	// must keep the data). Read by the init container through the
 	// downward API, so the wipe decision never enters the pod spec —
-	// podTemplateHash stays stable across the join.
+	// podTemplateHash stays stable across the first start.
 	dataWipedAnnotation = "etcd-multicluster.managed.openshift.io/data-wiped"
 
-	// memberUIDAnnotation carries the Member's UID to the join wipe through
+	// memberUIDAnnotation carries the Member's UID to the data wipe through
 	// the downward API. The wipe leaves the UID as a marker in the data dir,
 	// so a pod whose init container runs again — a node reboot recreates the
 	// pod sandbox and re-runs init containers while the annotation above
 	// still says "false" — recognises data it initialised and keeps it.
 	memberUIDAnnotation = "etcd-multicluster.managed.openshift.io/member-uid"
 
-	// wipeMarker is the file the join wipe leaves in the data dir.
+	// wipeMarker is the file the data wipe leaves in the data dir.
 	wipeMarker = ".member-uid"
+
+	// dataWipeContainer is the second init container of every member pod:
+	// the member-scoped stale-data wipe (dataWipeInitContainer).
+	dataWipeContainer = "wipe-stale-data"
 
 	// bootstrapDir is where the pod mounts the bootstrap ConfigMap (see
 	// bootstrapConfigMap): the gate that starts etcd reads the adopted
@@ -223,8 +227,12 @@ func (r *MemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	podExists := err == nil
 
 	// 2. The data claims, for a PVC-backed member: the pod mounts them, so
-	// they must exist first. A hostPath member has none and skips this.
-	if err := r.ensurePVCs(ctx, &member); err != nil {
+	// they must exist first. A hostPath member has none and skips this. A
+	// claim retained for this member is adopted, and the UID of the Member
+	// that retained it comes back for the pod (#56); its retention
+	// annotations stay until the pod exists (clearRetainedPVCAnnotations).
+	retainedFromUID, err := r.ensurePVCs(ctx, &member)
+	if err != nil {
 		log.Error(err, "Failed to ensure member PVCs")
 		return ctrl.Result{}, err
 	}
@@ -241,7 +249,7 @@ func (r *MemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	// data dir requires it), a PVC-backed one only prefers it, and neither is
 	// pinned before an address exists.
 	if !podExists {
-		desired := memberPod(&member, member.Status.PodName != "", clientNodePort)
+		desired := memberPod(&member, member.Status.PodName != "", clientNodePort, retainedFromUID)
 		if err := controllerutil.SetControllerReference(&member, desired, r.Scheme); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -250,10 +258,23 @@ func (r *MemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			log.Error(err, "Failed to create member Pod", "pod", podKey.Name)
 			return ctrl.Result{}, err
 		}
+		// The pod now carries the retained-from UID; only now may the claim
+		// forget it.
+		if err := r.clearRetainedPVCAnnotations(ctx, &member); err != nil {
+			log.Error(err, "Failed to clear retained PVC annotations")
+			return ctrl.Result{}, err
+		}
 		r.record(&member, "Normal", "PodCreated", fmt.Sprintf("Created member pod %s", podKey.Name))
 		log.Info("Created member Pod", "pod", podKey.Name, "image", member.Spec.Image,
 			"clientNodePort", clientNodePort, "peerNodePort", peerNodePort)
 		return r.updateStatus(ctx, &member, desired, clientNodePort, peerNodePort, "")
+	}
+
+	// A pass that crashed between the pod create and the clear above left
+	// the retention annotations behind; the pod exists, so drop them now.
+	if err := r.clearRetainedPVCAnnotations(ctx, &member); err != nil {
+		log.Error(err, "Failed to clear retained PVC annotations")
+		return ctrl.Result{}, err
 	}
 
 	// Rendered-spec drift (image, ports, TLS refs, probes) is reported, not
@@ -262,7 +283,7 @@ func (r *MemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	// last — and the recreation below lands the new template (#48,
 	// ADR-0042). Init-container churn never reaches here: the hash
 	// excludes it (podTemplateHash).
-	desired := memberPod(&member, member.Status.PodName != "", clientNodePort)
+	desired := memberPod(&member, member.Status.PodName != "", clientNodePort, retainedFromUID)
 	staleReason := ""
 	if pod.Annotations[podHashAnnotation] != podTemplateHash(desired) {
 		staleReason = podTemplateDriftReason(&pod, desired)
@@ -410,14 +431,18 @@ func pvcName(m *memberv1alpha1.Member, claimName string) string {
 // its spec is immutable once bound and its storage is the member's data,
 // so this never rewrites it — create-or-verify, never mutate. The one
 // exception is a claim retained for this member by its predecessor (#42):
-// it is adopted — controller reference taken, retention annotations
-// cleared — so the successor runs on the retained data. A hostPath member
-// has no templates and this is a no-op.
-func (r *MemberReconciler) ensurePVCs(ctx context.Context, m *memberv1alpha1.Member) error {
+// it is adopted — controller reference taken — so the successor runs on the
+// retained data, and the predecessor's UID it records (annRetainedFromUID)
+// is returned for the pod (#56). The retention annotations are NOT cleared
+// here: they stay until the member's pod exists (clearRetainedPVCAnnotations),
+// so a pod create that fails never loses the retained-from UID. The
+// retention sweep leaves the claim alone meanwhile, since its Member exists.
+// A hostPath member has no templates and this is a no-op.
+func (r *MemberReconciler) ensurePVCs(ctx context.Context, m *memberv1alpha1.Member) (retainedFromUID string, err error) {
 	for i := range m.Spec.VolumeClaimTemplates {
 		tmpl := &m.Spec.VolumeClaimTemplates[i]
 		if tmpl.Spec == nil {
-			return fmt.Errorf("volume claim template %q has no spec", tmpl.Name)
+			return "", fmt.Errorf("volume claim template %q has no spec", tmpl.Name)
 		}
 		desired := &corev1.PersistentVolumeClaim{
 			ObjectMeta: metav1.ObjectMeta{
@@ -428,35 +453,75 @@ func (r *MemberReconciler) ensurePVCs(ctx context.Context, m *memberv1alpha1.Mem
 			Spec: *tmpl.Spec.DeepCopy(),
 		}
 		if err := controllerutil.SetControllerReference(m, desired, r.Scheme); err != nil {
-			return err
+			return "", err
 		}
 		var existing corev1.PersistentVolumeClaim
 		err := r.Get(ctx, client.ObjectKeyFromObject(desired), &existing)
 		if apierrors.IsNotFound(err) {
 			if err := r.Create(ctx, desired); err != nil && !apierrors.IsAlreadyExists(err) {
-				return err
+				return "", err
 			}
 			continue
 		}
 		if err != nil {
-			return err
+			return "", err
 		}
 		// A claim its predecessor retained for this member's identity: take
 		// it back. The retention path cleared the owner references, so the
 		// claim survived the predecessor's deletion; adoption restores the
-		// controller reference and drops the annotations the retention sweep
-		// reads, so an adopted claim is never collected. Only the metadata
-		// changes — the spec and the data it holds are untouched.
-		if existing.Annotations[annRetainedFor] == m.Namespace+"/"+m.Name {
-			base := existing.DeepCopy()
-			if err := controllerutil.SetControllerReference(m, &existing, r.Scheme); err != nil {
-				return err
+		// controller reference. Only the owner references change — the spec
+		// and the data it holds are untouched.
+		if existing.Annotations[annRetainedFor] != m.Namespace+"/"+m.Name {
+			continue
+		}
+		if uid := existing.Annotations[annRetainedFromUID]; uid != "" && retainedFromUID == "" {
+			retainedFromUID = uid
+		}
+		if metav1.IsControlledBy(&existing, m) {
+			continue
+		}
+		base := existing.DeepCopy()
+		if err := controllerutil.SetControllerReference(m, &existing, r.Scheme); err != nil {
+			return "", err
+		}
+		if err := r.Patch(ctx, &existing, client.MergeFrom(base)); err != nil {
+			return "", err
+		}
+	}
+	return retainedFromUID, nil
+}
+
+// clearRetainedPVCAnnotations drops the retention annotations from the
+// member's adopted claims once its pod exists (#56): the pod carries the
+// retained-from UID from then on, and the retention sweep must never see an
+// adopted claim as unadopted once its Member is gone. A claim retained for
+// another identity is not ours to touch. Idempotent: a claim without the
+// annotations is left alone.
+func (r *MemberReconciler) clearRetainedPVCAnnotations(ctx context.Context, m *memberv1alpha1.Member) error {
+	for i := range m.Spec.VolumeClaimTemplates {
+		var claim corev1.PersistentVolumeClaim
+		key := types.NamespacedName{Namespace: m.Namespace, Name: pvcName(m, m.Spec.VolumeClaimTemplates[i].Name)}
+		if err := r.Get(ctx, key, &claim); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
 			}
-			delete(existing.Annotations, annRetainedFor)
-			delete(existing.Annotations, annRetainedAt)
-			if err := r.Patch(ctx, &existing, client.MergeFrom(base)); err != nil {
-				return err
-			}
+			return err
+		}
+		retainedFor, hasFor := claim.Annotations[annRetainedFor]
+		_, hasAt := claim.Annotations[annRetainedAt]
+		_, hasUID := claim.Annotations[annRetainedFromUID]
+		if !hasFor && !hasAt && !hasUID {
+			continue
+		}
+		if retainedFor != "" && retainedFor != m.Namespace+"/"+m.Name {
+			continue
+		}
+		base := claim.DeepCopy()
+		delete(claim.Annotations, annRetainedFor)
+		delete(claim.Annotations, annRetainedAt)
+		delete(claim.Annotations, annRetainedFromUID)
+		if err := r.Patch(ctx, &claim, client.MergeFrom(base)); client.IgnoreNotFound(err) != nil {
+			return err
 		}
 	}
 	return nil
@@ -479,7 +544,7 @@ func serviceNodePorts(svc *corev1.Service) (clientPort, peerPort int32) {
 // with the areas that must not restart a member removed.
 //
 // The init containers are excluded (#48, ADR-0042): they are orchestration
-// — the etcd-version stamp (#44), the join wipe (#16) — and never shape
+// — the etcd-version stamp (#44), the data wipe (#16, #4) — and never shape
 // the running etcd process, so changing them must restart nothing. The
 // hash landing the stamp on a standing fleet is a non-event, and the same
 // holds for any future init-level change.
@@ -900,7 +965,7 @@ func (r *MemberReconciler) ensureBootstrapConfigMap(ctx context.Context, m *memb
 // changed — the address yet, so the loop waits and logs the state once.
 // Running the same script on every container start covers first start, a
 // restarted container and a recreated pod alike. The OpenShift etcd image
-// ships sh, cat and find (the join wipe already relies on them); the script
+// ships sh, cat and find (the data wipe already relies on them); the script
 // adds no tool beyond them and no image to the supply chain.
 const gateScript = `dir=` + bootstrapDir + `
 last=""
@@ -941,11 +1006,16 @@ exec ` + etcdbinary.EtcdBin + ` "$@"`
 // softly prefers not to share a node with another member pod, replacing the
 // retired hard per-node cap (ADR-0030 D6).
 //
-// dataWiped tells the one-shot join wipe whether this member's data was
+// dataWiped tells the one-shot data wipe whether this member's data was
 // already initialized (every pod after the first for this CR); it lands in
 // an annotation read by the init container through the downward API, never
 // in the pod spec, so the rendered spec is identical for every recreation.
-func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32) *corev1.Pod {
+//
+// retainedFromUID is the UID of the Member that retained the data claim this
+// member adopted (annRetainedFromUID, #56), or empty. It stands in for the
+// Member's own replaced-from annotation when that is missing, so a successor
+// recreated without it still keeps its predecessor's retained data.
+func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32, retainedFromUID string) *corev1.Pod {
 	clientPort, peerPort := memberPodPorts(m)
 
 	dataVolume := corev1.Volume{Name: dataClaimName}
@@ -990,10 +1060,6 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32) *
 		nodeSelector = nil
 	}
 
-	clusterState := m.Spec.InitialClusterState
-	if clusterState == "" {
-		clusterState = "new" // pre-existing CRs predate the field (ADR-0019)
-	}
 	// The static flags: everything that does not name the adopted address.
 	etcdArgs := []string{
 		fmt.Sprintf("--name=%s", m.Spec.MemberName),
@@ -1026,9 +1092,15 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32) *
 		dataWipedAnnotation: wiped,
 		memberUIDAnnotation: string(m.UID),
 	}
-	// The replaced-from UID rides along so the join wipe can recognise the
-	// retained data of the Member this one replaces (#42, ND1/ND2).
-	if replacedFrom := m.Annotations[memberv1alpha1.AnnotationReplacedFrom]; replacedFrom != "" {
+	// The replaced-from UID rides along so the data wipe can recognise the
+	// retained data of the Member this one replaces (#42, ND1/ND2). The
+	// Member's own annotation wins; the retained claim's record is the
+	// fallback (#56). Annotations are outside podTemplateHash.
+	replacedFrom := m.Annotations[memberv1alpha1.AnnotationReplacedFrom]
+	if replacedFrom == "" {
+		replacedFrom = retainedFromUID
+	}
+	if replacedFrom != "" {
 		annotations[memberv1alpha1.AnnotationReplacedFrom] = replacedFrom
 	}
 
@@ -1043,10 +1115,9 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32) *
 			DNSPolicy:    corev1.DNSClusterFirst,
 			NodeSelector: nodeSelector,
 			Affinity:     &corev1.Affinity{NodeAffinity: nodeAffinity, PodAntiAffinity: memberAntiAffinity()},
-			// The etcd-version stamp is the FIRST init container, before
-			// the join wipe, for founders and joiners alike (#44).
-			InitContainers: append([]corev1.Container{etcdVersionInit(m.Spec.Image)},
-				joinWipeInitContainers(m.Spec.Image, clusterState)...),
+			// The etcd-version stamp is the FIRST init container (#44), the
+			// data wipe the second (#4) — founders and joiners alike.
+			InitContainers: []corev1.Container{etcdVersionInit(m.Spec.Image), dataWipeInitContainer(m.Spec.Image)},
 			Volumes: []corev1.Volume{
 				{
 					Name: "ca",
@@ -1161,7 +1232,7 @@ func memberAntiAffinity() *corev1.PodAntiAffinity {
 
 // etcdVersionInit is the etcd-version stamp (#44, ADR-0042): the FIRST
 // init container of every member pod, founder and joiner alike, ahead of
-// the join wipe. It executes the operand image's own etcd binary with
+// the data wipe. It executes the operand image's own etcd binary with
 // etcdbinary.VersionCommand, so the measured version lands in the
 // container's termination message, where updateStatus reads it without
 // needing pod logs. It mounts no volume and reads nothing from the pod's
@@ -1191,83 +1262,92 @@ func etcdVersionInit(image string) corev1.Container {
 	}
 }
 
-// joinWipeInitContainers renders the one-shot stale-data wipe for
-// joining members (#16; it replaces the busybox cleaner pod the control
-// operator used to schedule on the data planes, closing that #4 shape).
-// A joining member must not boot onto data left behind by a previous
-// membership: etcd ignores the --initial-* flags whenever a data dir
-// exists and would resume a dead member ID instead of joining the live
-// cluster (ADR-0019). The wipe runs as an init container of the member
-// pod on the operand image itself — the OpenShift etcd image ships sh
-// and find and runs as root — so no separate image enters the supply
-// chain. The wipe fires only for the FIRST pod created for the Member
+// dataWipeScript is the data wipe's decision, run under sh -ec. It keeps
+// the data dir when the data is this member's — a later pod (data-wiped
+// "true"), a re-run of the first pod's init container after a node reboot
+// (the marker names this Member), the retained data of the Member this one
+// replaced (the marker names the replaced-from UID), or a replaced member
+// whose predecessor predates the marker (no marker, but an etcd member
+// directory and a replaced-from UID) — and wipes everything else. Either
+// way it leaves this Member's UID as the marker.
+const dataWipeScript = `marker="${MEMBER_DATA_DIR}/` + wipeMarker + `"
+cur="$(cat "${marker}" 2>/dev/null || true)"
+keep=0
+if [ "${MEMBER_DATA_WIPED}" = "true" ]; then
+  keep=1
+elif [ -n "${cur}" ] && [ "${cur}" = "${MEMBER_UID}" ]; then
+  keep=1
+elif [ -n "${MEMBER_REPLACED_FROM}" ] && [ "${cur}" = "${MEMBER_REPLACED_FROM}" ]; then
+  keep=1
+elif [ -n "${MEMBER_REPLACED_FROM}" ] && [ ! -f "${marker}" ] && [ -d "${MEMBER_DATA_DIR}/member" ]; then
+  keep=1
+fi
+if [ "${keep}" = "1" ]; then
+  echo "member data already initialized; keeping ${MEMBER_DATA_DIR}"
+else
+  find "${MEMBER_DATA_DIR}" -mindepth 1 -delete
+  echo "wiped stale member data in ${MEMBER_DATA_DIR}"
+fi
+printf '%s' "${MEMBER_UID}" > "${marker}"`
+
+// dataWipeInitContainer renders the member-scoped stale-data wipe: the
+// second init container of EVERY member pod, founder and joiner alike (#16,
+// generalised to founders by #4). A member must not boot onto data left
+// behind by a previous membership: etcd ignores the --initial-* flags
+// whenever a data dir exists and would resume a dead member ID (ADR-0019),
+// and a founder on a stale hostPath dir would resume a dead cluster. No
+// cleaner pod clears a hostPath member's data at deletion, so this is where
+// stale data goes.
+//
+// It runs on the operand image itself (it ships sh and find), mounts only
+// the member's own data volume — never a parent directory — and sets no
+// securityContext: it runs as whatever the pod's admission assigns, so a
+// PVC-backed member admits under OpenShift's restricted-v2 SCC.
+//
+// The wipe fires only for the FIRST pod created for the Member
 // (dataWipedAnnotation, through the downward API) AND only while the data
 // dir does not carry this Member's UID marker (memberUIDAnnotation): the
 // annotation alone is fixed at pod creation, so a node reboot — which
 // recreates the sandbox and re-runs init containers of the SAME pod — would
 // wipe an initialised member. The marker of the Member this one replaced
-// (memberv1alpha1.AnnotationReplacedFrom, #42 ND1/ND2) counts as this
-// Member's own: an in-place successor restarts on its predecessor's
-// retained data, and wiping it
-// would break the retention contract (observed live: a patch roll of a
-// member that had joined wiped the retained WAL and the successor could
-// never start again). Every run, wipe or keep, leaves the marker, so
-// restarts, image rolls and node reboots of an initialised member keep its
-// data, including members that predate the marker (their later pods keep
-// and mark).
-func joinWipeInitContainers(image, clusterState string) []corev1.Container {
-	if clusterState != "existing" {
-		// Founding members bootstrap a fresh cluster onto empty data;
-		// their data dir must never be wiped.
-		return nil
-	}
-	cmd := `marker="${MEMBER_DATA_DIR}/` + wipeMarker + `"` +
-		`; if [ "${MEMBER_DATA_WIPED}" != "true" ]` +
-		` && [ "$(cat "${marker}" 2>/dev/null)" != "${MEMBER_UID}" ]` +
-		` && { [ -z "${MEMBER_REPLACED_FROM}" ] || [ "$(cat "${marker}" 2>/dev/null)" != "${MEMBER_REPLACED_FROM}" ]; }; then` +
-		` find "${MEMBER_DATA_DIR}" -mindepth 1 -delete` +
-		` && echo "wiped stale member data in ${MEMBER_DATA_DIR}";` +
-		` else echo "member data already initialized; keeping ${MEMBER_DATA_DIR}"; fi` +
-		`; printf '%s' "${MEMBER_UID}" > "${marker}"`
-	return []corev1.Container{{
-		Name:    "wipe-stale-data",
+// (memberv1alpha1.AnnotationReplacedFrom, #42 ND1/ND2; or the retained
+// claim's annRetainedFromUID, #56) counts as this Member's own: an in-place
+// successor restarts on its predecessor's retained data, and wiping it would
+// break the retention contract. A replaced member whose data predates the
+// marker (no marker, etcd's member directory present) is kept as well. Every
+// run, wipe or keep, leaves the marker. See dataWipeScript.
+func dataWipeInitContainer(image string) corev1.Container {
+	return corev1.Container{
+		Name:    dataWipeContainer,
 		Image:   image,
-		Command: []string{etcdbinary.ShBin, "-ec", cmd},
+		Command: []string{etcdbinary.ShBin, "-ec", dataWipeScript},
 		Env: []corev1.EnvVar{
 			{Name: "MEMBER_DATA_DIR", Value: memberData},
-			{
-				Name: "MEMBER_DATA_WIPED",
-				ValueFrom: &corev1.EnvVarSource{
-					FieldRef: &corev1.ObjectFieldSelector{
-						FieldPath: fmt.Sprintf("metadata.annotations['%s']", dataWipedAnnotation),
-					},
-				},
-			},
-			{
-				Name: "MEMBER_UID",
-				ValueFrom: &corev1.EnvVarSource{
-					FieldRef: &corev1.ObjectFieldSelector{
-						FieldPath: fmt.Sprintf("metadata.annotations['%s']", memberUIDAnnotation),
-					},
-				},
-			},
-			{
-				Name: "MEMBER_REPLACED_FROM",
-				ValueFrom: &corev1.EnvVarSource{
-					FieldRef: &corev1.ObjectFieldSelector{
-						FieldPath: fmt.Sprintf("metadata.annotations['%s']", memberv1alpha1.AnnotationReplacedFrom),
-					},
-				},
-			},
+			annotationEnv("MEMBER_DATA_WIPED", dataWipedAnnotation),
+			annotationEnv("MEMBER_UID", memberUIDAnnotation),
+			annotationEnv("MEMBER_REPLACED_FROM", memberv1alpha1.AnnotationReplacedFrom),
 		},
-		VolumeMounts: []corev1.VolumeMount{{Name: "data", MountPath: memberData}},
+		VolumeMounts: []corev1.VolumeMount{{Name: dataClaimName, MountPath: memberData}},
 		Resources: corev1.ResourceRequirements{
 			Requests: corev1.ResourceList{
 				corev1.ResourceCPU:    resource.MustParse("10m"),
 				corev1.ResourceMemory: resource.MustParse("32Mi"),
 			},
 		},
-	}}
+	}
+}
+
+// annotationEnv exposes one pod annotation to a container through the
+// downward API.
+func annotationEnv(name, annotation string) corev1.EnvVar {
+	return corev1.EnvVar{
+		Name: name,
+		ValueFrom: &corev1.EnvVarSource{
+			FieldRef: &corev1.ObjectFieldSelector{
+				FieldPath: fmt.Sprintf("metadata.annotations['%s']", annotation),
+			},
+		},
+	}
 }
 
 // SetupWithManager sets up the controller with the Manager.

@@ -39,6 +39,8 @@ const (
 	fixtureQuorum = "cluster1"
 	// fixtureMemberName is the member name the fixtures carry.
 	fixtureMemberName = "cluster1-dp2"
+	// fixturePredecessorUID is the UID of the Member a fixture replaced.
+	fixturePredecessorUID = "uid-predecessor"
 )
 
 // fixtureMember builds a minimal Member for pod rendering.
@@ -120,7 +122,7 @@ func fixturePVCBackedMember(clusterState string) *memberv1alpha1.Member {
 
 var _ = Describe("memberPod rendering", func() {
 	It("runs etcd and probes etcdctl from /usr/bin (OpenShift etcd layout)", func() {
-		pod := memberPod(fixtureMember("new"), true, fixtureClientNodePort)
+		pod := memberPod(fixtureMember("new"), true, fixtureClientNodePort, "")
 		Expect(pod.Spec.Containers).To(HaveLen(1))
 		cmd := pod.Spec.Containers[0].Command
 		Expect(cmd[0]).To(Equal("/usr/bin/sh"), "etcd starts through the bootstrap gate")
@@ -130,14 +132,14 @@ var _ = Describe("memberPod rendering", func() {
 	})
 
 	It("is pod-network and pinned to the member's node", func() {
-		pod := memberPod(fixtureMember("new"), true, fixtureClientNodePort)
+		pod := memberPod(fixtureMember("new"), true, fixtureClientNodePort, "")
 		Expect(pod.Spec.HostNetwork).To(BeFalse(), "members no longer bind the node's ports")
 		Expect(pod.Spec.DNSPolicy).To(Equal(corev1.DNSClusterFirst))
 		Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue("kubernetes.io/hostname", "dp2-worker"))
 	})
 
 	It("listens on the pod ports and advertises the assigned NodePorts", func() {
-		pod := memberPod(fixtureMember("new"), true, fixtureClientNodePort)
+		pod := memberPod(fixtureMember("new"), true, fixtureClientNodePort, "")
 		Expect(podArg(pod, "--listen-client-urls")).To(Equal("https://0.0.0.0:2379"))
 		Expect(podArg(pod, "--listen-peer-urls")).To(Equal("https://0.0.0.0:2380"))
 		Expect(podArg(pod, "--advertise-client-urls")).To(BeEmpty(), "the address is not in the pod spec")
@@ -148,7 +150,7 @@ var _ = Describe("memberPod rendering", func() {
 	It("honours explicit pod ports while still advertising the NodePorts", func() {
 		m := fixtureMember("new")
 		m.Spec.ClientPort, m.Spec.PeerPort = 12379, 12380
-		pod := memberPod(m, true, fixtureClientNodePort)
+		pod := memberPod(m, true, fixtureClientNodePort, "")
 		Expect(podArg(pod, "--listen-client-urls")).To(Equal("https://0.0.0.0:12379"))
 		Expect(podArg(pod, "--listen-peer-urls")).To(Equal("https://0.0.0.0:12380"))
 		Expect(bootstrapArg(m, "--advertise-client-urls")).To(Equal("https://10.89.0.4:31234"))
@@ -156,41 +158,51 @@ var _ = Describe("memberPod rendering", func() {
 	})
 
 	It("readiness-probes the client NodePort on the pod's own node IP", func() {
-		pod := memberPod(fixtureMember("new"), true, fixtureClientNodePort)
+		pod := memberPod(fixtureMember("new"), true, fixtureClientNodePort, "")
 		probe := pod.Spec.Containers[0].ReadinessProbe.Exec.Command
 		Expect(probe[2]).To(ContainSubstring(`--endpoints="https://${NODE_IP}:31234"`))
 	})
 
-	It("renders no wipe init container for a founding member", func() {
-		pod := memberPod(fixtureMember("new"), false, fixtureClientNodePort)
-		Expect(pod.Spec.InitContainers).To(HaveLen(1), "only the etcd-version stamp: founders wipe nothing")
-		Expect(pod.Spec.InitContainers[0].Name).To(Equal(etcdVersionContainer))
+	It("renders the one-shot data wipe on every member pod, founders and joiners alike (#4)", func() {
+		for _, m := range []*memberv1alpha1.Member{
+			fixtureMember("new"), fixtureMember("existing"), fixtureMember(""),
+			fixturePVCBackedMember("new"), fixturePVCBackedMember("existing"),
+		} {
+			pod := memberPod(m, false, fixtureClientNodePort, "")
+			Expect(pod.Spec.InitContainers).To(HaveLen(2))
+			Expect(pod.Spec.InitContainers[0].Name).To(Equal(etcdVersionContainer))
+			wipe := pod.Spec.InitContainers[1]
+			Expect(wipe.Name).To(Equal("wipe-stale-data"))
+			Expect(wipe.Image).To(Equal(m.Spec.Image), "the wipe must use the operand image itself")
+			Expect(wipe.VolumeMounts).To(Equal([]corev1.VolumeMount{{Name: dataClaimName, MountPath: memberData}}),
+				"the wipe mounts only the member's own data volume")
+			Expect(wipe.Command).To(ContainElement(ContainSubstring("find")))
+			// The wipe decision arrives via the downward API, not the spec.
+			var wiped *corev1.EnvVar
+			for i := range wipe.Env {
+				if wipe.Env[i].Name == "MEMBER_DATA_WIPED" {
+					wiped = &wipe.Env[i]
+				}
+			}
+			Expect(wiped).NotTo(BeNil())
+			Expect(wiped.ValueFrom.FieldRef.FieldPath).To(ContainSubstring(dataWipedAnnotation))
+		}
 	})
 
-	It("renders the one-shot wipe init container for a joining member", func() {
-		m := fixtureMember("existing")
-		pod := memberPod(m, false, fixtureClientNodePort)
-		Expect(pod.Spec.InitContainers).To(HaveLen(2))
-		wipe := pod.Spec.InitContainers[1]
-		Expect(wipe.Name).To(Equal("wipe-stale-data"))
-		Expect(wipe.Image).To(Equal(m.Spec.Image), "the wipe must use the operand image itself")
-		Expect(wipe.VolumeMounts[0].Name).To(Equal(dataClaimName))
-		Expect(wipe.Command).To(ContainElement(ContainSubstring("find")))
-		// The wipe decision arrives via the downward API, not the spec.
-		var wiped *corev1.EnvVar
-		for i := range wipe.Env {
-			if wipe.Env[i].Name == "MEMBER_DATA_WIPED" {
-				wiped = &wipe.Env[i]
+	It("sets no securityContext on any container, so a PVC member admits under restricted-v2", func() {
+		for _, m := range []*memberv1alpha1.Member{fixtureMember("new"), fixturePVCBackedMember("existing")} {
+			pod := memberPod(m, false, fixtureClientNodePort, "")
+			Expect(pod.Spec.SecurityContext).To(BeNil())
+			for _, c := range append(append([]corev1.Container{}, pod.Spec.InitContainers...), pod.Spec.Containers...) {
+				Expect(c.SecurityContext).To(BeNil(), "container %s must inherit the pod's admission", c.Name)
 			}
 		}
-		Expect(wiped).NotTo(BeNil())
-		Expect(wiped.ValueFrom.FieldRef.FieldPath).To(ContainSubstring(dataWipedAnnotation))
 	})
 
 	It("marks only the first pod for this CR as not yet wiped", func() {
-		first := memberPod(fixtureMember("existing"), false, fixtureClientNodePort)
+		first := memberPod(fixtureMember("existing"), false, fixtureClientNodePort, "")
 		Expect(first.Annotations[dataWipedAnnotation]).To(Equal("false"))
-		later := memberPod(fixtureMember("existing"), true, fixtureClientNodePort)
+		later := memberPod(fixtureMember("existing"), true, fixtureClientNodePort, "")
 		Expect(later.Annotations[dataWipedAnnotation]).To(Equal("true"))
 	})
 
@@ -200,23 +212,18 @@ var _ = Describe("memberPod rendering", func() {
 			return pod.Spec.InitContainers[0]
 		}
 
-		It("runs first for a founding member", func() {
-			pod := memberPod(fixtureMember("new"), false, fixtureClientNodePort)
-			init := initOf(pod)
-			Expect(init.Name).To(Equal(etcdVersionContainer))
-			Expect(pod.Spec.InitContainers).To(HaveLen(1), "a founder has no wipe; the stamp is its only init container")
-		})
-
-		It("runs first for a joining member, ahead of the join wipe", func() {
-			pod := memberPod(fixtureMember("existing"), false, fixtureClientNodePort)
-			init := initOf(pod)
-			Expect(init.Name).To(Equal(etcdVersionContainer), "the stamp measures before the wipe decides")
-			Expect(pod.Spec.InitContainers[1].Name).To(Equal("wipe-stale-data"))
+		It("runs first for founders and joiners, ahead of the data wipe", func() {
+			for _, state := range []string{"new", "existing"} {
+				pod := memberPod(fixtureMember(state), false, fixtureClientNodePort, "")
+				init := initOf(pod)
+				Expect(init.Name).To(Equal(etcdVersionContainer), "the stamp measures before the wipe decides")
+				Expect(pod.Spec.InitContainers[1].Name).To(Equal("wipe-stale-data"))
+			}
 		})
 
 		It("executes the operand binary and captures the version as its termination message", func() {
 			m := fixtureMember("existing")
-			init := initOf(memberPod(m, false, fixtureClientNodePort))
+			init := initOf(memberPod(m, false, fixtureClientNodePort, ""))
 			Expect(init.Image).To(Equal(m.Spec.Image), "the stamp measures the operand image itself")
 			Expect(init.Command).To(Equal([]string{etcdbinary.ShBin, "-ec", etcdbinary.EtcdBin + " --version > /dev/termination-log"}))
 			Expect(init.Command).To(Equal(etcdbinary.VersionCommand), "one definition of the measurement, in pkg/etcdbinary")
@@ -231,10 +238,10 @@ var _ = Describe("memberPod rendering", func() {
 	Context("podTemplateHash excludes init containers (#48)", func() {
 		It("does not drift a pod whose only difference is an init container", func() {
 			// The #48 shape: an operator upgrade that changes (or adds)
-			// init containers — the etcd-version stamp, the join wipe —
+			// init containers — the etcd-version stamp, the data wipe —
 			// restarts nothing, because none of it shapes the running
 			// etcd process.
-			pod := memberPod(fixtureMember("existing"), true, fixtureClientNodePort)
+			pod := memberPod(fixtureMember("existing"), true, fixtureClientNodePort, "")
 			Expect(pod.Annotations).NotTo(BeNil())
 			tampered := pod.DeepCopy()
 			tampered.Spec.InitContainers = append(tampered.Spec.InitContainers,
@@ -244,7 +251,7 @@ var _ = Describe("memberPod rendering", func() {
 		})
 
 		It("drifts a pod whose etcd container changed", func() {
-			pod := memberPod(fixtureMember("existing"), true, fixtureClientNodePort)
+			pod := memberPod(fixtureMember("existing"), true, fixtureClientNodePort, "")
 			tampered := pod.DeepCopy()
 			tampered.Spec.Containers[0].Image = "quay.io/openshift/origin-etcd@sha256:0000000000000000000000000000000000000000000000000000000000000000"
 			Expect(podTemplateHash(tampered)).NotTo(Equal(podTemplateHash(pod)))
@@ -253,21 +260,21 @@ var _ = Describe("memberPod rendering", func() {
 
 	Context("podTemplateDriftReason names the drifted area (#48)", func() {
 		It("names the etcd container when the image changed", func() {
-			desired := memberPod(fixtureMember("new"), true, fixtureClientNodePort)
+			desired := memberPod(fixtureMember("new"), true, fixtureClientNodePort, "")
 			drifted := desired.DeepCopy()
 			drifted.Spec.Containers[0].Image = "quay.io/openshift/origin-etcd@sha256:0000000000000000000000000000000000000000000000000000000000000000"
 			Expect(podTemplateDriftReason(drifted, desired)).To(Equal("EtcdContainerChanged"))
 		})
 
 		It("names the volumes when a secret reference changed", func() {
-			desired := memberPod(fixtureMember("new"), true, fixtureClientNodePort)
+			desired := memberPod(fixtureMember("new"), true, fixtureClientNodePort, "")
 			drifted := desired.DeepCopy()
 			drifted.Spec.Volumes[0].Secret.SecretName = "rotated-ca"
 			Expect(podTemplateDriftReason(drifted, desired)).To(Equal("VolumesChanged"))
 		})
 
 		It("falls back to the pod spec for anything else", func() {
-			desired := memberPod(fixtureMember("new"), true, fixtureClientNodePort)
+			desired := memberPod(fixtureMember("new"), true, fixtureClientNodePort, "")
 			drifted := desired.DeepCopy()
 			drifted.Spec.DNSPolicy = corev1.DNSNone
 			Expect(podTemplateDriftReason(drifted, desired)).To(Equal("PodSpecChanged"))
@@ -279,7 +286,7 @@ var _ = Describe("memberPod rendering", func() {
 			// defaultMode). They are not drift: a hash mismatch whose
 			// rendered fields all agree — a hash stored by an older
 			// render — must not blame the etcd container.
-			desired := memberPod(fixtureMember("new"), true, fixtureClientNodePort)
+			desired := memberPod(fixtureMember("new"), true, fixtureClientNodePort, "")
 			live := desired.DeepCopy()
 			c := &live.Spec.Containers[0]
 			c.TerminationMessagePath = "/dev/termination-log"
@@ -295,13 +302,13 @@ var _ = Describe("memberPod rendering", func() {
 		// The annotation carries the one-shot state; the spec (and so
 		// podTemplateHash) must not, or every join would drift-recreate
 		// its pod and node reboots could re-wipe a live member.
-		wipe := memberPod(fixtureMember("existing"), false, fixtureClientNodePort)
-		keep := memberPod(fixtureMember("existing"), true, fixtureClientNodePort)
+		wipe := memberPod(fixtureMember("existing"), false, fixtureClientNodePort, "")
+		keep := memberPod(fixtureMember("existing"), true, fixtureClientNodePort, "")
 		Expect(podTemplateHash(wipe)).To(Equal(podTemplateHash(keep)))
 	})
 
 	It("defaults the hostPath under /var/lib/kubelet when dataDir is omitted", func() {
-		pod := memberPod(fixtureMember("new"), true, fixtureClientNodePort)
+		pod := memberPod(fixtureMember("new"), true, fixtureClientNodePort, "")
 		var path string
 		for _, v := range pod.Spec.Volumes {
 			if v.Name == dataClaimName {
@@ -315,7 +322,7 @@ var _ = Describe("memberPod rendering", func() {
 	It("honours an explicit dataDir", func() {
 		m := fixtureMember("new")
 		m.Spec.DataDir = "/mnt/fast/etcd"
-		pod := memberPod(m, true, fixtureClientNodePort)
+		pod := memberPod(m, true, fixtureClientNodePort, "")
 		for _, v := range pod.Spec.Volumes {
 			if v.Name == dataClaimName {
 				Expect(v.HostPath.Path).To(Equal("/mnt/fast/etcd"))
@@ -329,7 +336,7 @@ var _ = Describe("memberPod rendering", func() {
 		// certificate's SAN. The CA chain and --peer-client-cert-auth still
 		// authenticate peers on top of it.
 		for _, m := range []*memberv1alpha1.Member{fixtureMember("new"), fixturePVCBackedMember("new")} {
-			pod := memberPod(m, true, fixtureClientNodePort)
+			pod := memberPod(m, true, fixtureClientNodePort, "")
 			Expect(pod.Spec.Containers[0].Args).NotTo(ContainElement(ContainSubstring("skip-client-san")))
 			Expect(pod.Spec.Containers[0].Command).NotTo(ContainElement(ContainSubstring("skip-client-san")))
 			Expect(podArg(pod, "--peer-client-cert-auth")).To(Equal("true"))
@@ -339,7 +346,7 @@ var _ = Describe("memberPod rendering", func() {
 	It("keeps the hostPath data volume and the hostname pin without templates", func() {
 		// Regression guard: the hostPath default is untouched by the PVC
 		// path — a member is one backing or the other, never both.
-		pod := memberPod(fixtureMember("new"), true, fixtureClientNodePort)
+		pod := memberPod(fixtureMember("new"), true, fixtureClientNodePort, "")
 		data := podVolume(pod, dataClaimName)
 		Expect(data).NotTo(BeNil())
 		Expect(data.HostPath).NotTo(BeNil())
@@ -354,7 +361,7 @@ var _ = Describe("memberPod rendering", func() {
 		// there is no host path in a PVC-backed member (B2).
 		m.Spec.DataDir = "/var/lib/kubelet/etcd-multicluster/ignored"
 
-		pod := memberPod(m, true, fixtureClientNodePort)
+		pod := memberPod(m, true, fixtureClientNodePort, "")
 
 		data := podVolume(pod, dataClaimName)
 		Expect(data).NotTo(BeNil())
@@ -382,11 +389,11 @@ var _ = Describe("memberPod rendering", func() {
 			"etcd's data dir is always the in-pod mount, never spec.dataDir")
 	})
 
-	It("keeps the join wipe on the in-pod data path under a PVC backing", func() {
+	It("keeps the data wipe on the in-pod data path under a PVC backing", func() {
 		// B3: the wipe init container operates on memberData, which the
 		// claim is mounted at — identical behavior under either backing.
 		m := fixturePVCBackedMember("existing")
-		pod := memberPod(m, false, fixtureClientNodePort)
+		pod := memberPod(m, false, fixtureClientNodePort, "")
 		Expect(pod.Spec.InitContainers).To(HaveLen(2))
 		wipe := pod.Spec.InitContainers[1]
 		Expect(wipe.VolumeMounts).To(ContainElement(corev1.VolumeMount{Name: dataClaimName, MountPath: memberData}))
@@ -394,11 +401,11 @@ var _ = Describe("memberPod rendering", func() {
 	})
 
 	It("renders a stable and backing-specific spec hash", func() {
-		pvcHash := podTemplateHash(memberPod(fixturePVCBackedMember("new"), true, fixtureClientNodePort))
-		hostHash := podTemplateHash(memberPod(fixtureMember("new"), true, fixtureClientNodePort))
+		pvcHash := podTemplateHash(memberPod(fixturePVCBackedMember("new"), true, fixtureClientNodePort, ""))
+		hostHash := podTemplateHash(memberPod(fixtureMember("new"), true, fixtureClientNodePort, ""))
 		Expect(pvcHash).NotTo(BeEmpty())
 		Expect(pvcHash).NotTo(Equal(hostHash), "the backing is part of the rendered spec")
-		Expect(podTemplateHash(memberPod(fixturePVCBackedMember("new"), true, fixtureClientNodePort))).
+		Expect(podTemplateHash(memberPod(fixturePVCBackedMember("new"), true, fixtureClientNodePort, ""))).
 			To(Equal(pvcHash), "rendering must be deterministic")
 	})
 
@@ -408,17 +415,17 @@ var _ = Describe("memberPod rendering", func() {
 		It("constrains a PVC-backed member to the zone and does not pin a node", func() {
 			m := fixturePVCBackedMember("new")
 			m.Spec.Zone = zone
-			pod := memberPod(m, true, fixtureClientNodePort)
+			pod := memberPod(m, true, fixtureClientNodePort, "")
 			Expect(pod.Spec.NodeSelector).To(Equal(map[string]string{"topology.kubernetes.io/zone": zone}))
 			Expect(pod.Spec.NodeSelector).NotTo(HaveKey("kubernetes.io/hostname"))
 		})
 
 		It("renders a PVC-backed member without a zone exactly as before", func() {
 			m := fixturePVCBackedMember("new")
-			unzoned := memberPod(m, true, fixtureClientNodePort)
+			unzoned := memberPod(m, true, fixtureClientNodePort, "")
 			Expect(unzoned.Spec.NodeSelector).To(BeNil(), "no zone, no selector: the pre-#8 render")
 			m.Spec.Zone = zone
-			zoned := memberPod(m, true, fixtureClientNodePort)
+			zoned := memberPod(m, true, fixtureClientNodePort, "")
 			Expect(podTemplateHash(zoned)).NotTo(Equal(podTemplateHash(unzoned)),
 				"the zone is part of the rendered spec; it rolls out through replacement")
 		})
@@ -426,7 +433,7 @@ var _ = Describe("memberPod rendering", func() {
 		It("adds the zone next to the hostname pin on a hostPath member", func() {
 			m := fixtureMember("new")
 			m.Spec.Zone = zone
-			pod := memberPod(m, true, fixtureClientNodePort)
+			pod := memberPod(m, true, fixtureClientNodePort, "")
 			Expect(pod.Spec.NodeSelector).To(Equal(map[string]string{
 				"kubernetes.io/hostname":      m.Spec.Advertisement.NodeName,
 				"topology.kubernetes.io/zone": zone,
@@ -435,13 +442,13 @@ var _ = Describe("memberPod rendering", func() {
 
 		It("pins a hostPath member by hostname alone without a zone", func() {
 			m := fixtureMember("new")
-			pod := memberPod(m, true, fixtureClientNodePort)
+			pod := memberPod(m, true, fixtureClientNodePort, "")
 			Expect(pod.Spec.NodeSelector).To(Equal(map[string]string{"kubernetes.io/hostname": m.Spec.Advertisement.NodeName}))
 		})
 	})
 
 	It("runs on ordinary workers: no control-plane toleration", func() {
-		pod := memberPod(fixtureMember("new"), true, fixtureClientNodePort)
+		pod := memberPod(fixtureMember("new"), true, fixtureClientNodePort, "")
 		Expect(pod.Spec.Tolerations).To(BeEmpty())
 	})
 })

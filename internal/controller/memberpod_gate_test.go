@@ -19,6 +19,7 @@ package controller
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,12 +44,12 @@ var _ = Describe("member pod before and after address adoption (ADR-0036)", func
 	unadopted := func() *corev1.Pod {
 		m := fixtureMember("new")
 		m.Spec.Advertisement, m.Spec.InitialCluster = memberv1alpha1.MemberAdvertisement{}, nil
-		return memberPod(m, false, fixtureClientNodePort)
+		return memberPod(m, false, fixtureClientNodePort, "")
 	}
 
 	It("renders an unpinned hostPath pod before adoption and a required pin after", func() {
 		Expect(unadopted().Spec.NodeSelector).To(BeEmpty(), "no node is known to pin to")
-		adopted := memberPod(fixtureMember("new"), false, fixtureClientNodePort)
+		adopted := memberPod(fixtureMember("new"), false, fixtureClientNodePort, "")
 		Expect(adopted.Spec.NodeSelector).To(HaveKeyWithValue("kubernetes.io/hostname", "dp2-worker"),
 			"a hostPath member's data lives on the adopted node")
 		Expect(adopted.Spec.Affinity.NodeAffinity).To(BeNil(), "a hostPath pin is required, never preferred")
@@ -57,11 +58,11 @@ var _ = Describe("member pod before and after address adoption (ADR-0036)", func
 	It("renders no node preference for a PVC member before adoption and only a preference after", func() {
 		m := fixturePVCBackedMember("new")
 		m.Spec.Advertisement, m.Spec.InitialCluster = memberv1alpha1.MemberAdvertisement{}, nil
-		before := memberPod(m, false, fixtureClientNodePort)
+		before := memberPod(m, false, fixtureClientNodePort, "")
 		Expect(before.Spec.NodeSelector).To(BeEmpty())
 		Expect(before.Spec.Affinity.NodeAffinity).To(BeNil())
 
-		after := memberPod(fixturePVCBackedMember("new"), false, fixtureClientNodePort)
+		after := memberPod(fixturePVCBackedMember("new"), false, fixtureClientNodePort, "")
 		Expect(after.Spec.NodeSelector).To(BeEmpty(), "never a required pin for a PVC member")
 		terms := after.Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution
 		Expect(terms).To(HaveLen(1))
@@ -74,25 +75,25 @@ var _ = Describe("member pod before and after address adoption (ADR-0036)", func
 		// may make the controller delete a pod for a change it cannot apply.
 		before := podTemplateHash(unadopted())
 		adopted := fixtureMember("new")
-		Expect(podTemplateHash(memberPod(adopted, false, fixtureClientNodePort))).To(Equal(before))
+		Expect(podTemplateHash(memberPod(adopted, false, fixtureClientNodePort, ""))).To(Equal(before))
 		adopted.Spec.Advertisement = memberv1alpha1.MemberAdvertisement{NodeName: "dp2-worker-b", Address: "10.89.0.50"}
-		Expect(podTemplateHash(memberPod(adopted, false, fixtureClientNodePort))).To(Equal(before))
+		Expect(podTemplateHash(memberPod(adopted, false, fixtureClientNodePort, ""))).To(Equal(before))
 
 		pvc := fixturePVCBackedMember("new")
-		pvcBefore := podTemplateHash(memberPod(pvc, false, fixtureClientNodePort))
+		pvcBefore := podTemplateHash(memberPod(pvc, false, fixtureClientNodePort, ""))
 		pvc.Spec.Advertisement = memberv1alpha1.MemberAdvertisement{NodeName: "dp2-worker-b", Address: "10.89.0.50"}
-		Expect(podTemplateHash(memberPod(pvc, false, fixtureClientNodePort))).To(Equal(pvcBefore))
+		Expect(podTemplateHash(memberPod(pvc, false, fixtureClientNodePort, ""))).To(Equal(pvcBefore))
 	})
 
 	It("still drifts the hash when the zone changes", func() {
 		m := fixtureMember("new")
-		a := podTemplateHash(memberPod(m, false, fixtureClientNodePort))
+		a := podTemplateHash(memberPod(m, false, fixtureClientNodePort, ""))
 		m.Spec.Zone = "us-east-2c"
-		Expect(podTemplateHash(memberPod(m, false, fixtureClientNodePort))).NotTo(Equal(a))
+		Expect(podTemplateHash(memberPod(m, false, fixtureClientNodePort, ""))).NotTo(Equal(a))
 	})
 
 	It("renders a soft anti-affinity on the member label, hostname topology, across namespaces", func() {
-		pod := memberPod(fixtureMember("new"), false, fixtureClientNodePort)
+		pod := memberPod(fixtureMember("new"), false, fixtureClientNodePort, "")
 		prefs := pod.Spec.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution
 		Expect(prefs).To(HaveLen(1))
 		Expect(pod.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution).To(BeEmpty(),
@@ -117,7 +118,7 @@ var _ = Describe("member pod before and after address adoption (ADR-0036)", func
 	})
 
 	It("carries no member address in the pod spec", func() {
-		a := memberPod(fixtureMember("new"), false, fixtureClientNodePort)
+		a := memberPod(fixtureMember("new"), false, fixtureClientNodePort, "")
 		for _, arg := range append(append([]string{}, a.Spec.Containers[0].Args...), a.Spec.Containers[0].Command...) {
 			Expect(arg).NotTo(ContainSubstring(fixtureAddress))
 		}
@@ -184,101 +185,145 @@ var _ = Describe("member pod before and after address adoption (ADR-0036)", func
 	})
 })
 
-var _ = Describe("join wipe of an initialised member (ADR-0036)", func() {
-	// The init container's script is run for real against a temp data dir.
+var _ = Describe("member data wipe (#16, #4, #42, #56)", func() {
+	// The init container's script is run for real, under sh -ec exactly as
+	// the pod runs it, against a temp data dir.
 	const memberUID = "uid-1"
 
 	var dir string
 
-	wipeWithReplacedFrom := func(wiped, uid, replacedFrom string) string {
-		init := joinWipeInitContainers("img", stateExisting)[0]
-		script := strings.ReplaceAll(init.Command[2], "${MEMBER_DATA_DIR}", dir)
-		cmd := exec.Command("sh", "-ec", script)
-		cmd.Env = append(os.Environ(),
-			"MEMBER_DATA_WIPED="+wiped, "MEMBER_UID="+uid, "MEMBER_REPLACED_FROM="+replacedFrom)
+	// run executes the wipe as a pod's first (laterPod false) or later
+	// (laterPod true) pod would, with the container's own shell flags.
+	run := func(laterPod bool, replacedFrom string) string {
+		init := dataWipeInitContainer("img")
+		Expect(init.Command[0]).To(Equal(etcdbinary.ShBin))
+		cmd := exec.Command("sh", init.Command[1], init.Command[2])
+		cmd.Env = append(os.Environ(), "MEMBER_DATA_DIR="+dir, fmt.Sprintf("MEMBER_DATA_WIPED=%t", laterPod),
+			"MEMBER_UID="+memberUID, "MEMBER_REPLACED_FROM="+replacedFrom)
 		out, err := cmd.CombinedOutput()
 		Expect(err).NotTo(HaveOccurred(), string(out))
 		return string(out)
 	}
-	wipe := func(wiped, uid string) string {
-		return wipeWithReplacedFrom(wiped, uid, "")
-	}
-	seed := func() {
+	seedMember := func() {
 		Expect(os.MkdirAll(filepath.Join(dir, "member", "snap"), 0o700)).To(Succeed())
 		Expect(os.WriteFile(filepath.Join(dir, "member", "snap", "db"), []byte("x"), 0o600)).To(Succeed())
+	}
+	mark := func(uid string) {
+		Expect(os.WriteFile(filepath.Join(dir, wipeMarker), []byte(uid), 0o600)).To(Succeed())
+	}
+	marker := func() string {
+		b, err := os.ReadFile(filepath.Join(dir, wipeMarker))
+		Expect(err).NotTo(HaveOccurred(), "every run leaves the marker")
+		return string(b)
 	}
 
 	BeforeEach(func() { dir = GinkgoT().TempDir() })
 
-	It("wipes stale data on the first pod of a Member and marks the dir", func() {
-		seed()
-		Expect(wipe("false", memberUID)).To(ContainSubstring("wiped stale member data"))
-		Expect(filepath.Join(dir, "member")).NotTo(BeADirectory())
-		marker, err := os.ReadFile(filepath.Join(dir, wipeMarker))
-		Expect(err).NotTo(HaveOccurred())
-		Expect(string(marker)).To(Equal(memberUID))
+	type row struct {
+		marker       string // "" leaves no marker file
+		seed         bool   // an etcd member directory is present
+		laterPod     bool   // the data-wiped annotation is "true"
+		replacedFrom string
+		keep         bool
+	}
+	DescribeTable("keeps only data that is this member's, and always marks it",
+		func(r row) {
+			if r.seed {
+				seedMember()
+			}
+			if r.marker != "" {
+				mark(r.marker)
+			}
+			out := run(r.laterPod, r.replacedFrom)
+			if r.keep {
+				Expect(out).To(ContainSubstring("keeping"))
+				if r.seed {
+					Expect(filepath.Join(dir, "member", "snap", "db")).To(BeARegularFile())
+				}
+			} else {
+				Expect(out).To(ContainSubstring("wiped stale member data"))
+				Expect(filepath.Join(dir, "member")).NotTo(BeAnExistingFile())
+				entries, err := os.ReadDir(dir)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(entries).To(HaveLen(1), "only the fresh marker survives a wipe")
+			}
+			Expect(marker()).To(Equal(memberUID))
+		},
+		Entry("1: a brand-new empty dir on a first pod is marked",
+			row{}),
+		Entry("2a: stale data marked by another membership is wiped",
+			row{marker: "uid-old", seed: true}),
+		Entry("2b: stale unmarked data under a founder's first pod is wiped (#4)",
+			row{seed: true}),
+		Entry("3: the same first pod re-run after a node reboot keeps its data",
+			row{marker: memberUID, seed: true, keep: true}),
+		Entry("4: a later pod keeps the data and marks a member that predates the marker",
+			row{seed: true, laterPod: true, keep: true}),
+		Entry("5: an in-place successor keeps the data its predecessor marked (#42)",
+			row{marker: fixturePredecessorUID, seed: true, replacedFrom: fixturePredecessorUID, keep: true}),
+		Entry("6: a replaced founder whose data predates the marker keeps it",
+			row{seed: true, replacedFrom: fixturePredecessorUID, keep: true}),
+		Entry("7: a replaced-from UID that does not name the data wipes it",
+			row{marker: "uid-someone-else", seed: true, replacedFrom: fixturePredecessorUID}),
+		Entry("8: an empty dir with a replaced-from UID is marked",
+			row{replacedFrom: fixturePredecessorUID}),
+	)
+
+	It("wipes unmarked stale files that are not an etcd member dir even with a replaced-from UID", func() {
+		Expect(os.WriteFile(filepath.Join(dir, "stray"), []byte("x"), 0o600)).To(Succeed())
+		Expect(run(false, fixturePredecessorUID)).To(ContainSubstring("wiped stale member data"))
+		Expect(filepath.Join(dir, "stray")).NotTo(BeAnExistingFile())
+		Expect(marker()).To(Equal(memberUID))
 	})
 
-	It("keeps the data when the same first pod's init container runs again after a node reboot", func() {
-		wipe("false", memberUID)
-		seed() // etcd initialised the member after the wipe
-		Expect(wipe("false", memberUID)).To(ContainSubstring("keeping"))
+	It("keeps the data once marked, so a reboot of the first pod keeps it too", func() {
+		run(false, "")
+		seedMember() // etcd initialised the member after the wipe
+		Expect(run(false, "")).To(ContainSubstring("keeping"))
 		Expect(filepath.Join(dir, "member", "snap", "db")).To(BeARegularFile())
 	})
 
-	It("keeps the data of a later pod and marks a member that predates the marker", func() {
-		seed()
-		Expect(wipe("true", memberUID)).To(ContainSubstring("keeping"))
-		Expect(filepath.Join(dir, "member", "snap", "db")).To(BeARegularFile())
-		Expect(filepath.Join(dir, wipeMarker)).To(BeARegularFile())
-		Expect(wipe("false", memberUID)).To(ContainSubstring("keeping"), "marked now, so a reboot of that pod keeps it too")
-	})
-
-	It("wipes data marked by another membership of the same name", func() {
-		wipe("false", "uid-old")
-		seed()
-		Expect(wipe("false", memberUID)).To(ContainSubstring("wiped stale member data"))
-		Expect(filepath.Join(dir, "member")).NotTo(BeADirectory())
-	})
-
-	It("keeps the retained data of the Member this one replaced (#42, ND1/ND2)", func() {
-		wipe("false", "uid-predecessor") // the predecessor initialised the dir and marked it
-		seed()
-		Expect(wipeWithReplacedFrom("false", memberUID, "uid-predecessor")).To(ContainSubstring("keeping"))
-		Expect(filepath.Join(dir, "member", "snap", "db")).To(BeARegularFile())
-		marker, err := os.ReadFile(filepath.Join(dir, wipeMarker))
-		Expect(err).NotTo(HaveOccurred())
-		Expect(string(marker)).To(Equal(memberUID), "the successor marks the data as its own")
-	})
-
-	It("wipes data the replaced-from UID does not name", func() {
-		wipe("false", "uid-someone-else")
-		seed()
-		Expect(wipeWithReplacedFrom("false", memberUID, "uid-predecessor")).To(ContainSubstring("wiped stale member data"))
-		Expect(filepath.Join(dir, "member")).NotTo(BeADirectory())
-	})
-
-	It("hands the UID to the init container through the downward API", func() {
-		init := joinWipeInitContainers("img", stateExisting)[0]
-		var env *corev1.EnvVar
-		for i := range init.Env {
-			if init.Env[i].Name == "MEMBER_UID" {
-				env = &init.Env[i]
+	It("hands the UID, the wipe decision and the replaced-from UID over through the downward API", func() {
+		init := dataWipeInitContainer("img")
+		fieldPaths := map[string]string{}
+		for _, e := range init.Env {
+			if e.ValueFrom != nil {
+				fieldPaths[e.Name] = e.ValueFrom.FieldRef.FieldPath
 			}
 		}
-		Expect(env).NotTo(BeNil())
-		Expect(env.ValueFrom.FieldRef.FieldPath).To(ContainSubstring(memberUIDAnnotation))
-		pod := memberPod(fixtureMember(stateExisting), false, fixtureClientNodePort)
+		Expect(fieldPaths).To(HaveKeyWithValue("MEMBER_UID", ContainSubstring(memberUIDAnnotation)))
+		Expect(fieldPaths).To(HaveKeyWithValue("MEMBER_DATA_WIPED", ContainSubstring(dataWipedAnnotation)))
+		Expect(fieldPaths).To(HaveKeyWithValue("MEMBER_REPLACED_FROM",
+			ContainSubstring(memberv1alpha1.AnnotationReplacedFrom)))
+		pod := memberPod(fixtureMember(stateExisting), false, fixtureClientNodePort, "")
 		Expect(pod.Annotations[memberUIDAnnotation]).To(Equal("uid-cluster1-dp2"))
 	})
 
 	It("stamps the replaced-from UID on the pod for the wipe to read (#42)", func() {
 		m := fixtureMember(stateExisting)
-		m.Annotations = map[string]string{memberv1alpha1.AnnotationReplacedFrom: "uid-predecessor"}
-		pod := memberPod(m, false, fixtureClientNodePort)
-		Expect(pod.Annotations[memberv1alpha1.AnnotationReplacedFrom]).To(Equal("uid-predecessor"))
+		m.Annotations = map[string]string{memberv1alpha1.AnnotationReplacedFrom: fixturePredecessorUID}
+		pod := memberPod(m, false, fixtureClientNodePort, "")
+		Expect(pod.Annotations[memberv1alpha1.AnnotationReplacedFrom]).To(Equal(fixturePredecessorUID))
 
-		plain := memberPod(fixtureMember(stateExisting), false, fixtureClientNodePort)
+		plain := memberPod(fixtureMember(stateExisting), false, fixtureClientNodePort, "")
 		Expect(plain.Annotations).NotTo(HaveKey(memberv1alpha1.AnnotationReplacedFrom), "a member that replaced nothing carries no replaced-from UID")
+	})
+
+	It("falls back to the retained claim's UID when the Member carries no replaced-from (#56)", func() {
+		pod := memberPod(fixturePVCBackedMember(stateExisting), false, fixtureClientNodePort, "uid-retained")
+		Expect(pod.Annotations[memberv1alpha1.AnnotationReplacedFrom]).To(Equal("uid-retained"))
+	})
+
+	It("prefers the Member's own replaced-from over the retained claim's UID", func() {
+		m := fixturePVCBackedMember(stateExisting)
+		m.Annotations = map[string]string{memberv1alpha1.AnnotationReplacedFrom: fixturePredecessorUID}
+		pod := memberPod(m, false, fixtureClientNodePort, "uid-retained")
+		Expect(pod.Annotations[memberv1alpha1.AnnotationReplacedFrom]).To(Equal(fixturePredecessorUID))
+	})
+
+	It("keeps the pod template hash independent of the replaced-from UID", func() {
+		m := fixturePVCBackedMember(stateExisting)
+		Expect(podTemplateHash(memberPod(m, false, fixtureClientNodePort, "uid-retained"))).
+			To(Equal(podTemplateHash(memberPod(m, false, fixtureClientNodePort, ""))))
 	})
 })
