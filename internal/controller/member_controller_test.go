@@ -118,8 +118,8 @@ var _ = Describe("Member pod-start version stamp (#44)", func() {
 	reconcileOnce := func(m *memberv1alpha1.Member) {
 		r := &MemberReconciler{
 			Client: k8sClient, Scheme: k8sClient.Scheme(),
-			APIReader: k8sClient, CleanupNamespace: testNamespace,
-			Recorder: recorder,
+			APIReader: k8sClient,
+			Recorder:  recorder,
 		}
 		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: keyOf(m)})
 		Expect(err).NotTo(HaveOccurred())
@@ -250,7 +250,7 @@ var _ = Describe("Member template drift reporting (#48)", func() {
 	reconcileOnce := func(m *memberv1alpha1.Member) {
 		r := &MemberReconciler{
 			Client: k8sClient, Scheme: k8sClient.Scheme(),
-			APIReader: k8sClient, CleanupNamespace: testNamespace,
+			APIReader: k8sClient,
 		}
 		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: keyOf(m)})
 		Expect(err).NotTo(HaveOccurred())

@@ -47,7 +47,7 @@ var _ = Describe("member volume claims", func() {
 	rec := func() *MemberReconciler {
 		return &MemberReconciler{
 			Client: k8sClient, Scheme: k8sClient.Scheme(),
-			APIReader: k8sClient, CleanupNamespace: testNamespace,
+			APIReader: k8sClient,
 		}
 	}
 	reconcileOnce := func(m *memberv1alpha1.Member) reconcile.Result {

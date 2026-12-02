@@ -145,11 +145,6 @@ type MemberReconciler struct {
 	APIReader client.Reader
 	Scheme    *runtime.Scheme
 	Recorder  record.EventRecorder
-
-	// CleanupNamespace is where member-data cleaner pods run: the
-	// operator's own namespace, since the Member's namespace is terminating
-	// by the time its data is cleaned. Empty means the Member's namespace.
-	CleanupNamespace string
 }
 
 // +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=members,verbs=get;list;watch;create;update;patch;delete
@@ -159,7 +154,6 @@ type MemberReconciler struct {
 // +kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=configmaps,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=core,resources=nodes,verbs=get;list;watch
 // The recorder used here is client-go's EventRecorder, which writes core
 // v1 Events (POST /api/v1/namespaces/<ns>/events) — not events.k8s.io.
 // Granting events.k8s.io left every event denied in the member namespace.

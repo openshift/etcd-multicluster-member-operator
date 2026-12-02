@@ -78,7 +78,7 @@ var _ = Describe("Member NodePort Services", func() {
 	rec := func() *MemberReconciler {
 		return &MemberReconciler{
 			Client: k8sClient, Scheme: k8sClient.Scheme(),
-			APIReader: k8sClient, CleanupNamespace: testNamespace,
+			APIReader: k8sClient,
 		}
 	}
 	reconcileOnce := func(m *memberv1alpha1.Member) reconcile.Result {
@@ -347,14 +347,5 @@ var _ = Describe("Member address adoption fields", func() {
 		err = k8sClient.Create(ctx, nodeOnly)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("spec.advertisement.address"))
-	})
-
-	It("finds a never-adopted member's data on the node its pod was last seen on", func() {
-		m := newNodePortMember("adopt-clean", false)
-		Expect(cleanupNode(m)).To(BeEmpty(), "never scheduled: nothing to clean")
-		m.Status.NodeName = "seen-node"
-		Expect(cleanupNode(m)).To(Equal("seen-node"))
-		m.Spec.Advertisement.NodeName = "adopted-node"
-		Expect(cleanupNode(m)).To(Equal("adopted-node"))
 	})
 })
