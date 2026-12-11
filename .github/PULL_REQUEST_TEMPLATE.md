@@ -4,7 +4,9 @@
 
 ## Superproject issue
 
-Closes etcd-multicluster-operator#<iid>
+Part of openshift/etcd-multicluster-operator#<number>
+
+<!-- Not "Closes": the superproject pull request closes the work item. -->
 
 <!-- Merge order: member-operator first, control-operator (re-vendor) second,
      superproject submodule-pointer bump (merged main SHAs only) third. -->
@@ -19,7 +21,7 @@ Closes etcd-multicluster-operator#<iid>
 <!-- api/v1alpha1 is vendored by control-operator. Pick one. -->
 
 - [ ] No API change; control-operator is unaffected
-- [ ] API change; control-operator MR (re-vendor + `make manifests generate`): <link>
+- [ ] API change; control-operator pull request (re-vendor + `make manifests generate`): <link>
 
 ## Tier 1 gates
 

@@ -59,10 +59,10 @@ change spans repositories, merge in this order:
    run `make manifests generate` there, and merge.
 3. **The superproject third.** Bump both submodule pointers to the **merged
    `main` SHAs**, never to an unmerged branch tip, and close the work item
-   with `Closes #N` in the merge request.
+   with `Closes #N` in the superproject pull request.
 
 If a change touches no API type, only step 1 and the pointer bump apply. The
-merge request template (`.gitlab/merge_request_templates/Default.md`) asks
+pull request template (`.github/PULL_REQUEST_TEMPLATE.md`) asks
 for the superproject issue, the regeneration check, the vendor impact and the
 Tier 1 gate output.
 
@@ -76,5 +76,5 @@ The full policy is `../TESTING.md` in the superproject; in short:
 | 2 | Targeted kind suites for the behavior you changed | before asking for merge, when behavior changed |
 | 3 | Merge-batch gauntlet across the whole system | once per merge batch, by the superproject |
 
-Paste the Tier 1 output into the merge request. If a gate cannot run on your
+Paste the Tier 1 output into the pull request. If a gate cannot run on your
 host, say so and say which, rather than omitting it.

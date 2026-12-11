@@ -35,5 +35,5 @@ what the `Member` asks for.
 
 Decisions live in the parent repository's ADRs (`../docs/adr/`, notably
 ADR-0016 for the pod shape and ADR-0020 for API conventions). Priorities
-and planned work are tracked as GitLab work items on the
-`scuppett/etcd-multicluster-operator` project, not in this repository.
+and planned work are tracked as GitHub issues on
+[`openshift/etcd-multicluster-operator`](https://github.com/openshift/etcd-multicluster-operator/issues), not in this repository.
