@@ -20,7 +20,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/internal/version"
+	"github.com/openshift/etcd-multicluster-member-operator/internal/version"
 )
 
 var _ = Describe("Parse", func() {

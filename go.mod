@@ -1,4 +1,4 @@
-module gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator
+module github.com/openshift/etcd-multicluster-member-operator
 
 go 1.26.0
 

@@ -41,8 +41,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
-	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/pkg/etcdbinary"
+	memberv1alpha1 "github.com/openshift/etcd-multicluster-member-operator/api/v1alpha1"
+	"github.com/openshift/etcd-multicluster-member-operator/pkg/etcdbinary"
 )
 
 const (
