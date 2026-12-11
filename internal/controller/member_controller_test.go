@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -349,5 +350,177 @@ var _ = Describe("Member template drift reporting (#48)", func() {
 		newPod := getPod(m)
 		Expect(newPod.UID).NotTo(Equal(podUID), "the recreation is how a coordinated restart lands")
 		Expect(newPod.Annotations[podHashAnnotation]).To(Equal(podTemplateHash(memberPod(m, true, getMember(m).Status.ClientNodePort, ""))))
+	})
+})
+
+var _ = Describe("Member pause annotation (#21)", func() {
+	ctx := context.Background()
+
+	var recorder *record.FakeRecorder
+
+	reconcileOnce := func(m *memberv1alpha1.Member) {
+		r := &MemberReconciler{
+			Client: k8sClient, Scheme: k8sClient.Scheme(),
+			APIReader: k8sClient,
+			Recorder:  recorder,
+		}
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: keyOf(m)})
+		Expect(err).NotTo(HaveOccurred())
+	}
+	getMember := func(m *memberv1alpha1.Member) *memberv1alpha1.Member {
+		var live memberv1alpha1.Member
+		Expect(k8sClient.Get(ctx, keyOf(m), &live)).To(Succeed())
+		return &live
+	}
+	getPod := func(m *memberv1alpha1.Member) *corev1.Pod {
+		var pod corev1.Pod
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: m.Namespace, Name: m.Spec.MemberName}, &pod)).To(Succeed())
+		return &pod
+	}
+	podMissing := func(m *memberv1alpha1.Member) bool {
+		var pod corev1.Pod
+		err := k8sClient.Get(ctx, types.NamespacedName{Namespace: m.Namespace, Name: m.Spec.MemberName}, &pod)
+		if errors.IsNotFound(err) {
+			return true
+		}
+		Expect(err).NotTo(HaveOccurred())
+		return false
+	}
+	pause := func(m *memberv1alpha1.Member) {
+		live := getMember(m)
+		if live.Annotations == nil {
+			live.Annotations = map[string]string{}
+		}
+		live.Annotations[memberv1alpha1.AnnotationPaused] = "true"
+		Expect(k8sClient.Update(ctx, live)).To(Succeed())
+	}
+	unpause := func(m *memberv1alpha1.Member) {
+		live := getMember(m)
+		delete(live.Annotations, memberv1alpha1.AnnotationPaused)
+		if len(live.Annotations) == 0 {
+			live.Annotations = nil
+		}
+		Expect(k8sClient.Update(ctx, live)).To(Succeed())
+	}
+	pausedCondition := func(m *memberv1alpha1.Member) *metav1.Condition {
+		return meta.FindStatusCondition(getMember(m).Status.Conditions, memberv1alpha1.ConditionPaused)
+	}
+	cleanup := func(m *memberv1alpha1.Member) {
+		_ = k8sClient.Delete(ctx, m)
+		if !podMissing(m) {
+			_ = k8sClient.Delete(ctx, getPod(m))
+		}
+		svc := &corev1.Service{}
+		_ = k8sClient.Get(ctx, types.NamespacedName{Namespace: m.Namespace, Name: m.Spec.MemberName}, svc)
+		_ = k8sClient.Delete(ctx, svc)
+	}
+
+	BeforeEach(func() { recorder = record.NewFakeRecorder(64) })
+
+	It("does not recreate a deleted pod while paused and persists the Paused condition", func() {
+		m := newNodePortMember("pause-hold", true)
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		DeferCleanup(func() { cleanup(m) })
+
+		reconcileOnce(m)
+		before := getMember(m).Status
+		running := meta.FindStatusCondition(before.Conditions, conditionPodRunning)
+		Expect(running).NotTo(BeNil())
+
+		By("pausing the member and deleting its pod")
+		pause(m)
+		drainEvents(recorder) // drop pre-pause events
+		Expect(k8sClient.Delete(ctx, getPod(m), crclient.GracePeriodSeconds(0))).To(Succeed())
+		reconcileOnce(m)
+
+		Expect(podMissing(m)).To(BeTrue(), "a paused member must not recreate its pod")
+		cond := pausedCondition(m)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+		Expect(cond.Reason).To(Equal("Paused"))
+		Expect(drainEvents(recorder)).To(ContainElement(ContainSubstring("ReconcilePaused")))
+
+		By("keeping the pre-pause status and children otherwise intact")
+		live := getMember(m)
+		kept := meta.FindStatusCondition(live.Status.Conditions, conditionPodRunning)
+		Expect(kept).NotTo(BeNil())
+		Expect(kept.Status).To(Equal(running.Status))
+		Expect(kept.Reason).To(Equal(running.Reason))
+		Expect(live.Status.NodeName).To(Equal(before.NodeName))
+		Expect(live.Status.ClientNodePort).To(Equal(before.ClientNodePort))
+		svc := &corev1.Service{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{
+			Namespace: m.Namespace, Name: m.Spec.MemberName}, svc)).To(Succeed(),
+			"the pause must not remove the member Service")
+
+		By("holding steady: a second paused pass writes and emits nothing")
+		reconcileOnce(m)
+		Expect(drainEvents(recorder)).To(BeEmpty())
+	})
+
+	It("recreates the pod and clears the Paused condition when unpaused", func() {
+		m := newNodePortMember("pause-resume", true)
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		DeferCleanup(func() { cleanup(m) })
+
+		reconcileOnce(m)
+		pause(m)
+		Expect(k8sClient.Delete(ctx, getPod(m), crclient.GracePeriodSeconds(0))).To(Succeed())
+		reconcileOnce(m)
+		Expect(podMissing(m)).To(BeTrue())
+		Expect(pausedCondition(m)).NotTo(BeNil(), "paused before the unpause")
+
+		By("removing the annotation: reconciliation resumes")
+		unpause(m)
+		reconcileOnce(m)
+
+		Expect(podMissing(m)).To(BeFalse(), "an unpaused member recreates its pod")
+		Expect(pausedCondition(m)).To(BeNil(), "the Paused condition must clear on the unpause")
+		Expect(meta.FindStatusCondition(getMember(m).Status.Conditions, conditionPodRunning)).NotTo(BeNil(),
+			"the resumed reconcile reports the pod as usual")
+	})
+
+	It("still deletes cleanly while paused", func() {
+		m := newNodePortMember("pause-delete", true)
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		reconcileOnce(m)
+		Expect(getMember(m).Finalizers).To(ContainElement(dataCleanupFinalizer))
+		pause(m)
+
+		By("deleting the paused member")
+		Expect(k8sClient.Delete(ctx, m)).To(Succeed())
+		r := &MemberReconciler{
+			Client: k8sClient, Scheme: k8sClient.Scheme(),
+			APIReader: k8sClient,
+			Recorder:  recorder,
+		}
+		deadline := time.Now().Add(20 * time.Second)
+		for {
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: keyOf(m)})
+			Expect(err).NotTo(HaveOccurred())
+			if errors.IsNotFound(k8sClient.Get(ctx, keyOf(m), &memberv1alpha1.Member{})) {
+				break
+			}
+			if time.Now().After(deadline) {
+				Fail("a paused Member must not wedge deletion")
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+
+		Expect(podMissing(m)).To(BeTrue(), "the finalizer removes the pod even while paused")
+		svc := &corev1.Service{}
+		Expect(errors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{
+			Namespace: m.Namespace, Name: m.Spec.MemberName}, svc))).To(BeTrue(),
+			"the member Service goes with the pod")
+	})
+
+	It("round-trips the Paused condition through statusEqual", func() {
+		unset := memberv1alpha1.MemberStatus{}
+		set := memberv1alpha1.MemberStatus{Conditions: []metav1.Condition{{
+			Type: memberv1alpha1.ConditionPaused, Status: metav1.ConditionTrue, Reason: "Paused",
+		}}}
+		Expect(statusEqual(unset, set)).To(BeFalse(), "setting Paused must persist, not be skipped")
+		Expect(statusEqual(set, unset)).To(BeFalse(), "clearing a set Paused must persist, not be skipped")
+		Expect(statusEqual(set, set)).To(BeTrue())
 	})
 })
