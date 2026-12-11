@@ -203,6 +203,17 @@ func (r *MemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		}
 	}
 
+	// A paused Member (#21, ADR-0052): reconciliation halts entirely so a
+	// human recovery runbook can act on the survivor's data and pod
+	// without this operator undoing the work. Nothing below runs: no
+	// Service, PVC, bootstrap ConfigMap or Pod is created, deleted or
+	// mutated. Deletion is exempt — the finalizer path above runs first —
+	// so pausing can never wedge a Member's removal; only the Paused
+	// condition is written (reconcilePaused).
+	if member.Annotations[memberv1alpha1.AnnotationPaused] == "true" {
+		return r.reconcilePaused(ctx, &member)
+	}
+
 	// 1. The Service first: it is what makes the member reachable at the
 	// advertised node:NodePort, and its ports must exist before the pod's
 	// flags can name them.
@@ -297,6 +308,37 @@ func (r *MemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 
 	return r.updateStatus(ctx, &member, &pod, clientNodePort, peerNodePort, staleReason)
+}
+
+// reconcilePaused records the paused state on a Member carrying the pause
+// annotation (AnnotationPaused, #21, ADR-0052): the Paused condition is
+// set True while every other status field — the PodRunning observation,
+// the node and port facts — is preserved exactly as it stood, so the
+// control operator and the runbook keep the pre-pause picture. A Normal
+// ReconcilePaused event is emitted and the status is written only on the
+// transition into the paused state; a steady paused state writes nothing.
+// Reconciliation returns without touching the pod, Service, PVCs or
+// bootstrap ConfigMap: the pause is what makes the runbook's
+// --force-new-cluster step safe from this operator's interference.
+func (r *MemberReconciler) reconcilePaused(ctx context.Context, m *memberv1alpha1.Member) (ctrl.Result, error) {
+	status := *m.Status.DeepCopy()
+	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+		Type:               memberv1alpha1.ConditionPaused,
+		Status:             metav1.ConditionTrue,
+		Reason:             "Paused",
+		Message:            "Reconciliation paused via annotation for operator recovery",
+		ObservedGeneration: m.Generation,
+	})
+	if statusEqual(m.Status, status) {
+		return ctrl.Result{}, nil
+	}
+	m.Status = status
+	if err := r.persistStatus(ctx, m); err != nil {
+		logf.FromContext(ctx).Error(err, "Failed to update Member status")
+		return ctrl.Result{}, err
+	}
+	r.record(m, "Normal", "ReconcilePaused", "Reconciliation paused via annotation for operator recovery")
+	return ctrl.Result{}, nil
 }
 
 // memberLabels are the labels shared by the member pod and its Service
@@ -862,7 +904,12 @@ func statusEqual(a, b memberv1alpha1.MemberStatus) bool {
 		a.EtcdVersion != b.EtcdVersion {
 		return false
 	}
-	for _, t := range []string{conditionPodRunning, conditionPodTemplateStale} {
+	// ConditionPaused is compared so the transition into and out of the
+	// paused state (#21) always persists: updateStatus builds its status
+	// without the Paused condition, so without this entry the removal
+	// would read as no change and a once-paused Member would keep
+	// reporting Paused forever.
+	for _, t := range []string{conditionPodRunning, conditionPodTemplateStale, memberv1alpha1.ConditionPaused} {
 		ca := meta.FindStatusCondition(a.Conditions, t)
 		cb := meta.FindStatusCondition(b.Conditions, t)
 		if (ca == nil) != (cb == nil) {
