@@ -2,6 +2,14 @@
 # ADR-0035). Bound to Group etcd-multicluster-control, which the EKS
 # access entry maps the data-plane administration role onto. The kind
 # harness binds the same ClusterRole to the quorum-control SA.
+#
+# The two trailing read-only grants serve operational availability
+# probing (#59, ADR-0052): the control operator reads the member
+# operator Deployment to detect MemberOperatorUnavailable and lists the
+# webhook Service's EndpointSlices to detect WebhookUnavailable. They
+# are deliberately narrow — read-only, one named Deployment, list-only
+# on EndpointSlices — and must stay in sync with the kind/ROSA copy in
+# the superproject (kind/manifests/dp-rbac.yaml).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -30,3 +38,16 @@ rules:
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["apps"]
+    # Member-operator liveness for availability probing (#59, ADR-0052):
+    # the one Deployment the control operator watches on each plane, by
+    # name, read-only.
+    resources: ["deployments"]
+    resourceNames: ["etcd-multicluster-member-operator-controller-manager"]
+    verbs: ["get"]
+  - apiGroups: ["discovery.k8s.io"]
+    # Webhook readiness for availability probing (#59, ADR-0052): the
+    # EndpointSlices of the member operator's webhook Service, listed
+    # read-only.
+    resources: ["endpointslices"]
+    verbs: ["list"]
