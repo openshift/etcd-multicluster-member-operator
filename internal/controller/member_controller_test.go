@@ -288,7 +288,7 @@ var _ = Describe("Member template drift reporting (#48)", func() {
 
 		By("rolling the image: the rendered template changes under a live pod")
 		live := getMember(m)
-		live.Spec.Image = "quay.io/openshift/origin-etcd@sha256:330bdb7c6abfc7d9a06bf1f198ccffa7cb54e809f5b4fe095c7e66c66502e915"
+		live.Spec.Image = "kind-registry:5000/etcd-payload@sha256:30e9ecc408135b3ed3d40dc026af7c8bba1392d84b07a2e7f7dbf3491012a95c"
 		Expect(k8sClient.Update(ctx, live)).To(Succeed())
 		reconcileOnce(m)
 
