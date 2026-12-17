@@ -32,9 +32,10 @@ const (
 	fixtureClientNodePort = 31234
 	fixturePeerNodePort   = 31876
 	fixtureAddress        = "10.89.0.4"
-	// fixtureImage is the pinned origin-etcd digest the fixtures carry; the
-	// value is irrelevant to rendering assertions, its presence is not.
-	fixtureImage = "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5"
+	// fixtureImage is the pinned composed-index digest (the V2 rung of the
+	// superproject's committed cache) the fixtures carry; the value is
+	// irrelevant to rendering assertions, its presence is not.
+	fixtureImage = "kind-registry:5000/etcd-payload@sha256:35ff01f47f14cc9f732b3da4d9be9d16281d9c5750a45c6f019a761a17bd06a4"
 	// fixtureQuorum is the quorum name the fixtures belong to.
 	fixtureQuorum = "cluster1"
 	// fixtureMemberName is the member name the fixtures carry.

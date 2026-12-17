@@ -45,8 +45,8 @@ const (
 	fixtureReadvertiseAddress = "10.89.1.220"
 	fixtureReadvertiseNode    = "dp1-worker"
 	// fixtureImage is the digest-pinned operand image the live Member
-	// carries (digest completed from the truncated live dump).
-	fixtureImage = "quay.io/openshift/origin-etcd@sha256:8e2ec597604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5"
+	// carries (the V1 rung of the superproject's committed cache).
+	fixtureImage = "kind-registry:5000/etcd-payload@sha256:4a158b795e9630a1dc3fd80bb84ba93c2b05400f16a19b0a3f86f3b01bb039fc"
 	// fixtureDataDir is the hostPath default the live Member carries.
 	fixtureDataDir = "/var/lib/kubelet/etcd-multicluster/cluster1/cluster1-dp1"
 	// fixtureCASecret and fixtureCertSecret name the member's PKI.

@@ -22,18 +22,13 @@ import (
 	"testing"
 )
 
-// The fixtures are the REAL `--version` outputs of the four origin-etcd
-// digests the harness pins (harness/lib.sh), captured with
-//
-//	podman run --rm --entrypoint /usr/bin/etcd \
-//	  quay.io/openshift/origin-etcd@<digest> --version
-//
-// digest → version, measured 2026-11-15:
-//
-//	sha256:3ecd805fb196c13db09f4c203101449bf632683ca037c8a293705eaedc150415 → 3.5.26 (V0, tag 4.20)
-//	sha256:8e2ec5973ea5bec500b2652e69eeb3a6a94fe6fd2ef4ac9aadcacf562e887722 → 3.6.5  (V1, tag 4.22)
-//	sha256:330bdb7c6abfc7d9a06bf1f198ccffa7cb54e809f5b4fe095c7e66c66502e915 → 3.6.16 (V2, tag 5.0)
-//	sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5 → 3.6.16 (V3, tag 5.1)
+// The fixtures are the REAL `--version` outputs of four etcd operand builds,
+// captured on 2026-11-15 from the since-retired OKD origin-etcd pins (the
+// 4.20, 4.22, 5.0 and 5.1 tags; etcd 3.5.26, 3.6.5, 3.6.16 and 3.6.16).
+// They are frozen sample text: the parser reads output shape, never an
+// image reference. The current operand is the composed amd64+arm64 index of
+// official OCP payload etcd digests (ADR-0053); its rungs and measured
+// versions live in the superproject's scripts/lib.sh.
 var fixtureVersions = map[string]string{
 	"v0-3.5.26.txt": "3.5.26",
 	"v1-3.6.5.txt":  "3.6.5",
