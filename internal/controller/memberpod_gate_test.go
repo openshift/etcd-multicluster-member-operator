@@ -327,3 +327,282 @@ var _ = Describe("member data wipe (#16, #4, #42, #56)", func() {
 			To(Equal(podTemplateHash(memberPod(m, false, fixtureClientNodePort, ""))))
 	})
 })
+
+var _ = Describe("member pod snapshot restore gate (#6)", func() {
+	const (
+		restoreNodeIP = "10.0.0.1"
+		restoreURL    = "https://s3.example.com/cluster1/1700000000.db"
+	)
+
+	var (
+		dir, binDir, dataDir, restorePath, snapshotPath string
+		etcdOut, curlOut, toolOut                       string
+	)
+
+	// rewrite points the gate's every path at the temp tree. The
+	// replacements are ordered: /usr/bin/etcd is a prefix of /usr/bin/etcdctl
+	// and /usr/bin/etcdutl, so the longer paths must go first.
+	rewrite := func() string {
+		script := gateScript
+		for _, r := range []struct{ old, repl string }{
+			{etcdbinary.EtcdctlBin, filepath.Join(binDir, "etcdctl")},
+			{etcdbinary.EtcdutlBin, filepath.Join(binDir, "etcdutl")},
+			{etcdbinary.EtcdBin, filepath.Join(binDir, etcdContainer)},
+			{etcdbinary.CurlBin, filepath.Join(binDir, "curl")},
+			{bootstrapDir, filepath.Join(dir, "bootstrap")},
+			{memberData, dataDir},
+			{restoreDir, restorePath},
+		} {
+			script = strings.ReplaceAll(script, r.old, r.repl)
+		}
+		return script
+	}
+
+	command := func(ctx context.Context, extraEnv map[string]string) *exec.Cmd {
+		cmd := exec.CommandContext(ctx, "sh", "-c", rewrite(), gateArgv0, "--name=m1", "--data-dir="+dataDir)
+		cmd.Env = append(os.Environ(), "NODE_IP="+restoreNodeIP, "FAKE_SNAPSHOT="+snapshotPath)
+		for k, v := range extraEnv {
+			cmd.Env = append(cmd.Env, k+"="+v)
+		}
+		return cmd
+	}
+
+	run := func(extraEnv map[string]string, wait time.Duration) (string, bool) {
+		ctx, cancel := context.WithTimeout(context.Background(), wait)
+		defer cancel()
+		cmd := command(ctx, extraEnv)
+		var buf bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &buf, &buf
+		err := cmd.Run()
+		return buf.String(), ctx.Err() == nil && err == nil
+	}
+
+	// fakeTool writes a stand-in for etcdutl or etcdctl: it records its
+	// invocation and plays restore, creating the --data-dir it was given
+	// with a member/snap/db inside — the directory the gate swaps into
+	// place.
+	fakeTool := func(bin string) {
+		script := `#!/bin/sh
+{
+  printf 'argv0=%s ETCDCTL_API=%s\n' "$0" "${ETCDCTL_API:-}"
+  printf '%s\n' "$@"
+  printf 'invocation-end\n'
+} >> ` + toolOut + `
+datadir=""
+for arg in "$@"; do
+  case "$arg" in
+    --data-dir=*) datadir="${arg#--data-dir=}" ;;
+  esac
+done
+if [ -n "$datadir" ]; then
+  mkdir -p "$datadir/member/snap"
+  printf 'restored' > "$datadir/member/snap/db"
+fi
+`
+		Expect(os.WriteFile(bin, []byte(script), 0o700)).To(Succeed())
+	}
+
+	// fakeCurl writes a stand-in for curl: it records the URL it was given
+	// and copies the prepared snapshot (or an S3 error document) to the -o
+	// target. FAKE_CURL_FAIL makes it fail like a network error.
+	fakeCurl := func() {
+		script := `#!/bin/sh
+out=""
+url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    --retry|--retry-delay) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+printf '%s\n' "$url" >> ` + curlOut + `
+if [ -n "$FAKE_CURL_FAIL" ]; then
+  echo "curl: (7) Failed to connect" >&2
+  exit 7
+fi
+cat "$FAKE_SNAPSHOT" > "$out"
+`
+		Expect(os.WriteFile(filepath.Join(binDir, "curl"), []byte(script), 0o700)).To(Succeed())
+	}
+
+	writeURL := func() {
+		Expect(os.WriteFile(filepath.Join(restorePath, "url"), []byte(restoreURL), 0o600)).To(Succeed())
+	}
+	seedDatabase := func(content string) {
+		Expect(os.MkdirAll(filepath.Join(dataDir, "member", "snap"), 0o700)).To(Succeed())
+		Expect(os.WriteFile(filepath.Join(dataDir, "member", "snap", "db"), []byte(content), 0o600)).To(Succeed())
+	}
+	markerIs := func(uid string) {
+		b, err := os.ReadFile(filepath.Join(dataDir, wipeMarker))
+		Expect(err).NotTo(HaveOccurred(), "the wipe marker is never touched")
+		Expect(string(b)).To(Equal(uid))
+	}
+	restoredDB := func() string {
+		b, err := os.ReadFile(filepath.Join(dataDir, "member", "snap", "db"))
+		Expect(err).NotTo(HaveOccurred())
+		return string(b)
+	}
+
+	BeforeEach(func() {
+		dir = GinkgoT().TempDir()
+		binDir = filepath.Join(dir, "bin")
+		dataDir = filepath.Join(dir, "data")
+		restorePath = filepath.Join(dir, "restore")
+		for _, d := range []string{binDir, dataDir, restorePath, filepath.Join(dir, "bootstrap")} {
+			Expect(os.Mkdir(d, 0o700)).To(Succeed())
+		}
+		etcdOut = filepath.Join(dir, "etcd.args")
+		curlOut = filepath.Join(dir, "curl.args")
+		toolOut = filepath.Join(dir, "tool.args")
+		snapshotPath = filepath.Join(dir, "snapshot.db")
+		Expect(os.WriteFile(snapshotPath, []byte("fake-etcd-snapshot"), 0o600)).To(Succeed())
+		// The data wipe has already run: the member UID marker is stamped.
+		Expect(os.WriteFile(filepath.Join(dataDir, wipeMarker), []byte("uid-1"), 0o600)).To(Succeed())
+		// The bootstrap ConfigMap of an adopted founding member, carrying
+		// the restore scalars alongside the address-bearing flags.
+		for name, content := range map[string]string{
+			"address":               restoreNodeIP,
+			"flags":                 "--advertise-client-urls=https://10.0.0.1:31000\n--initial-advertise-peer-urls=https://10.0.0.1:31001\n--initial-cluster-state=new\n",
+			"member-name":           "m1",
+			"peer-url":              "https://10.0.0.1:31001",
+			"initial-cluster":       "m1=https://10.0.0.1:31001",
+			"initial-cluster-token": "quorum",
+		} {
+			Expect(os.WriteFile(filepath.Join(dir, "bootstrap", name), []byte(content), 0o600)).To(Succeed())
+		}
+		// The etcd stub records the arguments the gate execs it with.
+		stub := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + etcdOut + "\n"
+		Expect(os.WriteFile(filepath.Join(binDir, etcdContainer), []byte(stub), 0o700)).To(Succeed())
+		fakeCurl()
+	})
+
+	It("downloads, restores and swaps in the snapshot with etcdutl before starting etcd", func() {
+		fakeTool(filepath.Join(binDir, "etcdutl"))
+		writeURL()
+		out, exited := run(map[string]string{restoreExpectedEnv: restoreExpectedTrue}, 10*time.Second)
+		Expect(exited).To(BeTrue(), out)
+		Expect(out).To(ContainSubstring("restored snapshot from " + restoreURL))
+
+		calls, err := os.ReadFile(toolOut)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(calls)).To(ContainSubstring("argv0=" + filepath.Join(binDir, "etcdutl") + " ETCDCTL_API=\n"))
+		Expect(string(calls)).To(ContainSubstring("snapshot\nstatus\n"), "the snapshot is checked before it is restored")
+		Expect(string(calls)).To(ContainSubstring("snapshot\nrestore\n"))
+		Expect(string(calls)).To(ContainSubstring("--data-dir=" + dataDir + "/.restore-staging/data\n"))
+		Expect(string(calls)).To(ContainSubstring("--name=m1\n"))
+		Expect(string(calls)).To(ContainSubstring("--initial-advertise-peer-urls=https://10.0.0.1:31001\n"))
+		Expect(string(calls)).To(ContainSubstring("--initial-cluster=m1=https://10.0.0.1:31001\n"))
+		Expect(string(calls)).To(ContainSubstring("--initial-cluster-token=quorum\n"))
+		Expect(string(calls)).To(ContainSubstring("--bump-revision=1000000000\n"))
+		Expect(string(calls)).To(ContainSubstring("--mark-compacted\n"))
+
+		urls, err := os.ReadFile(curlOut)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(urls)).To(ContainSubstring(restoreURL))
+
+		etcdArgs, err := os.ReadFile(etcdOut)
+		Expect(err).NotTo(HaveOccurred(), "etcd starts after the restore")
+		Expect(string(etcdArgs)).To(ContainSubstring("--name=m1"))
+
+		Expect(restoredDB()).To(Equal("restored"), "the restored member directory is swapped into the data dir")
+		markerIs("uid-1")
+		Expect(filepath.Join(dataDir, ".restore-staging")).NotTo(BeAnExistingFile(), "the staging directory is cleaned up")
+	})
+
+	It("falls back to etcdctl under ETCDCTL_API=3 when the image has no etcdutl", func() {
+		fakeTool(filepath.Join(binDir, "etcdctl"))
+		writeURL()
+		out, exited := run(map[string]string{restoreExpectedEnv: restoreExpectedTrue}, 10*time.Second)
+		Expect(exited).To(BeTrue(), out)
+		Expect(restoredDB()).To(Equal("restored"))
+
+		calls, err := os.ReadFile(toolOut)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(calls)).To(ContainSubstring("argv0=" + filepath.Join(binDir, "etcdctl") + " ETCDCTL_API=3\n"))
+		Expect(string(calls)).To(ContainSubstring("--bump-revision=1000000000\n"))
+		Expect(string(calls)).To(ContainSubstring("--mark-compacted\n"))
+	})
+
+	It("fails closed on an S3 XML error document instead of restoring it", func() {
+		fakeTool(filepath.Join(binDir, "etcdutl"))
+		Expect(os.WriteFile(snapshotPath,
+			[]byte(`<?xml version="1.0"?><Error><Code>AccessDenied</Code></Error>`), 0o600)).To(Succeed())
+		writeURL()
+		out, exited := run(map[string]string{restoreExpectedEnv: restoreExpectedTrue}, 10*time.Second)
+		Expect(exited).To(BeFalse(), "the gate must not start etcd on a failed download")
+		Expect(out).To(ContainSubstring("XML error document"))
+		Expect(etcdOut).NotTo(BeAnExistingFile())
+		Expect(toolOut).NotTo(BeAnExistingFile())
+		Expect(filepath.Join(dataDir, "member")).NotTo(BeAnExistingFile(), "the data dir is not corrupted")
+		Expect(filepath.Join(dataDir, ".restore-staging")).NotTo(BeAnExistingFile())
+		markerIs("uid-1")
+	})
+
+	It("fails closed when the download itself fails", func() {
+		fakeTool(filepath.Join(binDir, "etcdutl"))
+		writeURL()
+		out, exited := run(map[string]string{restoreExpectedEnv: restoreExpectedTrue, "FAKE_CURL_FAIL": "1"}, 10*time.Second)
+		Expect(exited).To(BeFalse())
+		Expect(out).To(ContainSubstring("snapshot download from " + restoreURL + " failed"))
+		Expect(etcdOut).NotTo(BeAnExistingFile())
+		Expect(filepath.Join(dataDir, ".restore-staging")).NotTo(BeAnExistingFile())
+		markerIs("uid-1")
+	})
+
+	It("skips the restore once the member has a database, even with the Secret gone", func() {
+		fakeTool(filepath.Join(binDir, "etcdutl"))
+		seedDatabase("live")
+		// No url file: the control operator deleted the Secret after the
+		// restore succeeded. RESTORE_EXPECTED stays true for the member's
+		// life; the database is what proves the restore already ran.
+		out, exited := run(map[string]string{restoreExpectedEnv: restoreExpectedTrue}, 10*time.Second)
+		Expect(exited).To(BeTrue(), out)
+		Expect(out).NotTo(ContainSubstring("restored snapshot"))
+		Expect(out).To(ContainSubstring("starting etcd on " + restoreNodeIP))
+		Expect(toolOut).NotTo(BeAnExistingFile(), "no restore tool runs on a restart")
+		Expect(restoredDB()).To(Equal("live"))
+		markerIs("uid-1")
+	})
+
+	It("waits for the restore URL instead of booting an empty database", func() {
+		fakeTool(filepath.Join(binDir, "etcdutl"))
+		out, exited := run(map[string]string{restoreExpectedEnv: restoreExpectedTrue}, 1500*time.Millisecond)
+		Expect(exited).To(BeFalse(), "etcd must not start while the restore Secret does not exist yet")
+		Expect(out).To(ContainSubstring("waiting for restore snapshot secret URL"))
+		Expect(etcdOut).NotTo(BeAnExistingFile())
+		Expect(filepath.Join(dataDir, "member")).NotTo(BeAnExistingFile())
+		markerIs("uid-1")
+	})
+
+	It("restores and starts etcd once the URL appears while it waits", func() {
+		fakeTool(filepath.Join(binDir, "etcdutl"))
+		cmd := command(context.Background(), map[string]string{restoreExpectedEnv: restoreExpectedTrue})
+		var buf bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &buf, &buf
+		Expect(cmd.Start()).To(Succeed())
+		DeferCleanup(func() { _ = cmd.Process.Kill() })
+
+		// The control operator creates the restore Secret mid-wait.
+		time.Sleep(1 * time.Second)
+		writeURL()
+		Expect(cmd.Wait()).To(Succeed(), buf.String())
+
+		Expect(buf.String()).To(ContainSubstring("waiting for restore snapshot secret URL"))
+		Expect(buf.String()).To(ContainSubstring("restored snapshot from " + restoreURL))
+		Expect(restoredDB()).To(Equal("restored"))
+		etcdArgs, err := os.ReadFile(etcdOut)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(etcdArgs)).To(ContainSubstring("--name=m1"))
+	})
+
+	It("starts etcd directly without spec.restore, even with no URL file", func() {
+		// A member that restores nothing has no restore volume, so no URL
+		// file can exist; the gate must not wait on one.
+		out, exited := run(nil, 10*time.Second)
+		Expect(exited).To(BeTrue(), out)
+		Expect(out).To(ContainSubstring("starting etcd on " + restoreNodeIP))
+		Expect(out).NotTo(ContainSubstring("waiting for restore"))
+	})
+})

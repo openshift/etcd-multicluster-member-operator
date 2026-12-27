@@ -42,6 +42,9 @@ const (
 	fixtureMemberName = "cluster1-dp2"
 	// fixturePredecessorUID is the UID of the Member a fixture replaced.
 	fixturePredecessorUID = "uid-predecessor"
+	// fixtureRestoreSecret names the restore Secret a restoring fixture
+	// carries (#6): the fixed namespace-local name.
+	fixtureRestoreSecret = "restore-snapshot"
 )
 
 // fixtureMember builds a minimal Member for pod rendering.
@@ -121,6 +124,15 @@ func fixturePVCBackedMember(clusterState string) *memberv1alpha1.Member {
 	return m
 }
 
+// fixtureRestoreMember builds a founding member created to restore a
+// snapshot (#6): the same member with spec.restore naming the restore
+// Secret.
+func fixtureRestoreMember() *memberv1alpha1.Member {
+	m := fixtureMember("new")
+	m.Spec.Restore = memberv1alpha1.MemberRestore{SecretName: fixtureRestoreSecret}
+	return m
+}
+
 var _ = Describe("memberPod rendering", func() {
 	It("runs etcd and probes etcdctl from /usr/bin (OpenShift etcd layout)", func() {
 		pod := memberPod(fixtureMember("new"), true, fixtureClientNodePort, "")
@@ -191,13 +203,70 @@ var _ = Describe("memberPod rendering", func() {
 	})
 
 	It("sets no securityContext on any container, so a PVC member admits under restricted-v2", func() {
-		for _, m := range []*memberv1alpha1.Member{fixtureMember("new"), fixturePVCBackedMember("existing")} {
+		for _, m := range []*memberv1alpha1.Member{fixtureMember("new"), fixturePVCBackedMember("existing"), fixtureRestoreMember()} {
 			pod := memberPod(m, false, fixtureClientNodePort, "")
 			Expect(pod.Spec.SecurityContext).To(BeNil())
 			for _, c := range append(append([]corev1.Container{}, pod.Spec.InitContainers...), pod.Spec.Containers...) {
 				Expect(c.SecurityContext).To(BeNil(), "container %s must inherit the pod's admission", c.Name)
 			}
 		}
+	})
+
+	Context("with spec.restore (#6)", func() {
+		It("mounts the restore Secret read-only, optionally, and expects a restore", func() {
+			pod := memberPod(fixtureRestoreMember(), true, fixtureClientNodePort, "")
+			vol := podVolume(pod, restoreVolumeName)
+			Expect(vol).NotTo(BeNil())
+			Expect(vol.Secret).NotTo(BeNil())
+			Expect(vol.Secret.SecretName).To(Equal(fixtureRestoreSecret))
+			Expect(vol.Secret.Optional).To(Equal(new(true)),
+				"the control operator deletes the Secret once the restore has succeeded; a required volume would wedge every later pod")
+			var mount *corev1.VolumeMount
+			for i := range pod.Spec.Containers[0].VolumeMounts {
+				if pod.Spec.Containers[0].VolumeMounts[i].Name == restoreVolumeName {
+					mount = &pod.Spec.Containers[0].VolumeMounts[i]
+				}
+			}
+			Expect(mount).NotTo(BeNil())
+			Expect(mount.MountPath).To(Equal(restoreDir))
+			Expect(mount.ReadOnly).To(BeTrue())
+			Expect(pod.Spec.Containers[0].Env).To(ContainElement(corev1.EnvVar{Name: restoreExpectedEnv, Value: restoreExpectedTrue}),
+				"the gate fails closed while the restore Secret does not exist yet")
+		})
+
+		It("renders no restore volume and no RESTORE_EXPECTED without spec.restore", func() {
+			pod := memberPod(fixtureMember("new"), true, fixtureClientNodePort, "")
+			Expect(podVolume(pod, restoreVolumeName)).To(BeNil(), "a member that restores nothing mounts no restore Secret")
+			for _, e := range pod.Spec.Containers[0].Env {
+				Expect(e.Name).NotTo(Equal(restoreExpectedEnv))
+			}
+		})
+
+		It("drifts the pod template hash, so the restore volume rolls out through replacement", func() {
+			plain := memberPod(fixtureMember("new"), true, fixtureClientNodePort, "")
+			restoring := memberPod(fixtureRestoreMember(), true, fixtureClientNodePort, "")
+			Expect(podTemplateHash(restoring)).NotTo(Equal(podTemplateHash(plain)))
+		})
+	})
+
+	Context("bootstrapConfigMap restore metadata (#6)", func() {
+		It("publishes the restore scalars once the member is adopted", func() {
+			cm := bootstrapConfigMap(fixtureRestoreMember(), fixtureClientNodePort, fixturePeerNodePort)
+			Expect(cm.Data["address"]).To(Equal(fixtureAddress), "the existing keys are untouched")
+			Expect(cm.Data["flags"]).To(ContainSubstring("--initial-cluster-state=new"))
+			Expect(cm.Data["member-name"]).To(Equal(fixtureMemberName))
+			Expect(cm.Data["peer-url"]).To(Equal("https://10.89.0.4:31876"))
+			Expect(cm.Data["initial-cluster"]).To(Equal("cluster1-dp1=https://10.89.0.3:31876,cluster1-dp2=https://10.89.0.4:31876"))
+			Expect(cm.Data["initial-cluster-token"]).To(Equal(fixtureQuorum))
+		})
+
+		It("withholds the restore scalars while the member is unadopted", func() {
+			m := fixtureRestoreMember()
+			m.Spec.Advertisement, m.Spec.InitialCluster = memberv1alpha1.MemberAdvertisement{}, nil
+			cm := bootstrapConfigMap(m, fixtureClientNodePort, fixturePeerNodePort)
+			Expect(cm.Data).To(Equal(map[string]string{"address": "", "flags": ""}),
+				"the restore scalars arrive with adoption, like the address does")
+		})
 	})
 
 	It("marks only the first pod for this CR as not yet wiped", func() {

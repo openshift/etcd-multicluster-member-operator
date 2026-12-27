@@ -159,6 +159,12 @@ var _ = Describe("Member NodePort Services", func() {
 		Expect(cm.Data["flags"]).To(ContainSubstring(fmt.Sprintf("--advertise-client-urls=https://10.89.0.4:%d\n", clientNP)))
 		Expect(cm.Data["flags"]).To(ContainSubstring(fmt.Sprintf("--initial-advertise-peer-urls=https://10.89.0.4:%d\n", peerNP)))
 		Expect(cm.Data["flags"]).To(ContainSubstring("--initial-cluster-state=new\n"))
+		// The restore scalars (#6): clean values the gate hands to
+		// etcdutl without parsing the flag lines apart.
+		Expect(cm.Data["member-name"]).To(Equal("np-start"))
+		Expect(cm.Data["peer-url"]).To(Equal(fmt.Sprintf("https://10.89.0.4:%d", peerNP)))
+		Expect(cm.Data["initial-cluster"]).To(Equal("np-start=https://10.89.0.4:31876"))
+		Expect(cm.Data["initial-cluster-token"]).To(Equal("np"))
 	})
 
 	It("creates the pod before the address is adopted and keeps etcd stopped", func() {
