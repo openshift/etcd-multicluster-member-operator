@@ -1064,6 +1064,13 @@ func (r *MemberReconciler) ensureBootstrapConfigMap(ctx context.Context, m *memb
 // may start before the control operator has written the restore Secret, and
 // a member that asked for a snapshot must never boot an empty database, so
 // the gate waits for the URL file to appear instead of starting etcd.
+//
+// The URL the Secret carries is a SigV4 presigned request, so its query
+// string holds X-Amz-Signature and X-Amz-Security-Token credentials. curl
+// needs the full URL, but the gate's log lines never print it: every
+// message names the object with the query string stripped
+// (url_redacted="${url%%\?*}"), so a failed download or a successful
+// restore cannot leak the presign material into pod logs.
 const gateScript = `dir=` + bootstrapDir + `
 last=""
 while :; do
@@ -1098,16 +1105,17 @@ if [ ! -f "$data_dir/member/snap/db" ]; then
     sleep 2
   done
   if [ -n "$url" ]; then
+    url_redacted="${url%%\?*}"
     staging="$data_dir/.restore-staging"
     rm -rf "$staging"
     mkdir -p "$staging"
     if ! ` + etcdbinary.CurlBin + ` -fsSL --retry 3 --retry-delay 2 -o "$staging/snapshot.db" "$url"; then
-      echo "snapshot download from $url failed" >&2
+      echo "snapshot download from $url_redacted failed" >&2
       rm -rf "$staging"
       exit 1
     fi
     if [ "$(head -c 5 "$staging/snapshot.db")" = "<?xml" ]; then
-      echo "snapshot download from $url returned an XML error document, not an etcd snapshot" >&2
+      echo "snapshot download from $url_redacted returned an XML error document, not an etcd snapshot" >&2
       rm -rf "$staging"
       exit 1
     fi
@@ -1141,7 +1149,7 @@ if [ ! -f "$data_dir/member/snap/db" ]; then
       exit 1
     fi
     rm -rf "$staging"
-    echo "restored snapshot from $url into $data_dir"
+    echo "restored snapshot from $url_redacted into $data_dir"
   fi
 fi
 echo "starting etcd on $want"

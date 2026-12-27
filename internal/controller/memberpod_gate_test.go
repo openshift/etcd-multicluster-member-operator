@@ -331,7 +331,13 @@ var _ = Describe("member data wipe (#16, #4, #42, #56)", func() {
 var _ = Describe("member pod snapshot restore gate (#6)", func() {
 	const (
 		restoreNodeIP = "10.0.0.1"
-		restoreURL    = "https://s3.example.com/cluster1/1700000000.db"
+		// restoreURLBase is the snapshot object's URL. restoreURL adds the
+		// SigV4 presign query string a real restore Secret carries —
+		// credentials the gate's log lines must never show.
+		restoreURLBase = "https://s3.example.com/cluster1/1700000000.db"
+		restoreSig     = "sig-SECRET-value"
+		restoreToken   = "tok-SECRET-value"
+		restoreURL     = restoreURLBase + "?X-Amz-Signature=" + restoreSig + "&X-Amz-Security-Token=" + restoreToken
 	)
 
 	var (
@@ -445,6 +451,16 @@ cat "$FAKE_SNAPSHOT" > "$out"
 		return string(b)
 	}
 
+	// noSecretsLeaked asserts the SigV4 presign query-string material
+	// (X-Amz-Signature, X-Amz-Security-Token and their values) never
+	// reaches the gate's stdout or stderr, on success or failure alike.
+	noSecretsLeaked := func(out string) {
+		Expect(out).NotTo(ContainSubstring(restoreSig))
+		Expect(out).NotTo(ContainSubstring(restoreToken))
+		Expect(out).NotTo(ContainSubstring("X-Amz-Signature"))
+		Expect(out).NotTo(ContainSubstring("X-Amz-Security-Token"))
+	}
+
 	BeforeEach(func() {
 		dir = GinkgoT().TempDir()
 		binDir = filepath.Join(dir, "bin")
@@ -483,7 +499,9 @@ cat "$FAKE_SNAPSHOT" > "$out"
 		writeURL()
 		out, exited := run(map[string]string{restoreExpectedEnv: restoreExpectedTrue}, 10*time.Second)
 		Expect(exited).To(BeTrue(), out)
-		Expect(out).To(ContainSubstring("restored snapshot from " + restoreURL))
+		Expect(out).To(ContainSubstring("restored snapshot from "+restoreURLBase+" into "+dataDir),
+			"the log names the object, query string stripped")
+		noSecretsLeaked(out)
 
 		calls, err := os.ReadFile(toolOut)
 		Expect(err).NotTo(HaveOccurred())
@@ -500,7 +518,8 @@ cat "$FAKE_SNAPSHOT" > "$out"
 
 		urls, err := os.ReadFile(curlOut)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(string(urls)).To(ContainSubstring(restoreURL))
+		Expect(string(urls)).To(ContainSubstring(restoreURL),
+			"curl still receives the full presigned URL; only the logs are redacted")
 
 		etcdArgs, err := os.ReadFile(etcdOut)
 		Expect(err).NotTo(HaveOccurred(), "etcd starts after the restore")
@@ -517,6 +536,7 @@ cat "$FAKE_SNAPSHOT" > "$out"
 		out, exited := run(map[string]string{restoreExpectedEnv: restoreExpectedTrue}, 10*time.Second)
 		Expect(exited).To(BeTrue(), out)
 		Expect(restoredDB()).To(Equal("restored"))
+		noSecretsLeaked(out)
 
 		calls, err := os.ReadFile(toolOut)
 		Expect(err).NotTo(HaveOccurred())
@@ -533,6 +553,8 @@ cat "$FAKE_SNAPSHOT" > "$out"
 		out, exited := run(map[string]string{restoreExpectedEnv: restoreExpectedTrue}, 10*time.Second)
 		Expect(exited).To(BeFalse(), "the gate must not start etcd on a failed download")
 		Expect(out).To(ContainSubstring("XML error document"))
+		Expect(out).To(ContainSubstring("snapshot download from " + restoreURLBase))
+		noSecretsLeaked(out)
 		Expect(etcdOut).NotTo(BeAnExistingFile())
 		Expect(toolOut).NotTo(BeAnExistingFile())
 		Expect(filepath.Join(dataDir, "member")).NotTo(BeAnExistingFile(), "the data dir is not corrupted")
@@ -545,7 +567,8 @@ cat "$FAKE_SNAPSHOT" > "$out"
 		writeURL()
 		out, exited := run(map[string]string{restoreExpectedEnv: restoreExpectedTrue, "FAKE_CURL_FAIL": "1"}, 10*time.Second)
 		Expect(exited).To(BeFalse())
-		Expect(out).To(ContainSubstring("snapshot download from " + restoreURL + " failed"))
+		Expect(out).To(ContainSubstring("snapshot download from " + restoreURLBase + " failed"))
+		noSecretsLeaked(out)
 		Expect(etcdOut).NotTo(BeAnExistingFile())
 		Expect(filepath.Join(dataDir, ".restore-staging")).NotTo(BeAnExistingFile())
 		markerIs("uid-1")
@@ -590,7 +613,8 @@ cat "$FAKE_SNAPSHOT" > "$out"
 		Expect(cmd.Wait()).To(Succeed(), buf.String())
 
 		Expect(buf.String()).To(ContainSubstring("waiting for restore snapshot secret URL"))
-		Expect(buf.String()).To(ContainSubstring("restored snapshot from " + restoreURL))
+		Expect(buf.String()).To(ContainSubstring("restored snapshot from " + restoreURLBase))
+		noSecretsLeaked(buf.String())
 		Expect(restoredDB()).To(Equal("restored"))
 		etcdArgs, err := os.ReadFile(etcdOut)
 		Expect(err).NotTo(HaveOccurred())
