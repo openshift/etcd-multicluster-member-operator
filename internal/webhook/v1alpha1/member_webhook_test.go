@@ -67,6 +67,17 @@ const (
 	// mismatch case.
 	fixtureOtherNamespace = "hub-b"
 
+	// fixtureRestoreSecret names the restore Secret a restoring fixture
+	// carries (#6): the fixed namespace-local name, always inside the
+	// 63-character budget.
+	fixtureRestoreSecret = "restore-snapshot"
+
+	// pathRestore is the restore path in rejection messages.
+	pathRestore = "spec.restore"
+
+	// stateExisting is the joining member's initialClusterState.
+	stateExisting = "existing"
+
 	// pathOwner is the owner provenance path in rejection messages.
 	pathOwner = "spec.owner"
 
@@ -249,6 +260,22 @@ func TestValidateCreate(t *testing.T) {
 		}
 	})
 
+	t.Run("accepts a founding Member created with a restore", func(t *testing.T) {
+		m := liveMember()
+		m.Spec.Restore = memberv1alpha1.MemberRestore{SecretName: fixtureRestoreSecret}
+		if _, err := validator.ValidateCreate(ctx, m); err != nil {
+			t.Errorf("expected a founding Member with a restore to be admitted, got %v", err)
+		}
+	})
+
+	t.Run("rejects a restore on a joining Member", func(t *testing.T) {
+		m := liveMember()
+		m.Spec.Restore = memberv1alpha1.MemberRestore{SecretName: fixtureRestoreSecret}
+		m.Spec.InitialClusterState = stateExisting
+		_, err := validator.ValidateCreate(ctx, m)
+		rejected(t, err, pathRestore, "founding member")
+	})
+
 	cases := []struct {
 		name     string
 		mutate   func(*memberv1alpha1.Member)
@@ -309,7 +336,7 @@ func TestValidateUpdate(t *testing.T) {
 			{Name: fixtureName, PeerURL: "https://" + fixtureAddress + ":32611"},
 			{Name: "cluster1-dp2", PeerURL: "https://10.89.1.220:32611"},
 		}
-		newM.Spec.InitialClusterState = "existing"
+		newM.Spec.InitialClusterState = stateExisting
 		if _, err := validator.ValidateUpdate(ctx, oldM, newM); err != nil {
 			t.Errorf("expected bootstrap completion to be admitted, got %v", err)
 		}
@@ -436,6 +463,33 @@ func TestValidateUpdate(t *testing.T) {
 			newM.Spec.Owner = completeOwner()
 			_, err := validator.ValidateUpdate(ctx, oldM, newM)
 			rejected(t, err, pathOwner, msgImmutable)
+		})
+	})
+
+	t.Run("snapshot restore (#6)", func(t *testing.T) {
+		restored := func() *memberv1alpha1.Member {
+			m := liveMember()
+			m.Spec.Restore = memberv1alpha1.MemberRestore{SecretName: fixtureRestoreSecret}
+			return m
+		}
+		t.Run("admits an unchanged restore on a re-publish", func(t *testing.T) {
+			if _, err := validator.ValidateUpdate(ctx, restored(), restored()); err != nil {
+				t.Errorf("expected an unchanged restore to be admitted, got %v", err)
+			}
+		})
+		t.Run("rejects adding a restore to a Member born without one", func(t *testing.T) {
+			_, err := validator.ValidateUpdate(ctx, liveMember(), restored())
+			rejected(t, err, pathRestore, msgImmutable)
+		})
+		t.Run("rejects changing the restore secretName", func(t *testing.T) {
+			oldM, newM := restored(), restored()
+			newM.Spec.Restore.SecretName = fixtureRestoreSecret + "-2"
+			_, err := validator.ValidateUpdate(ctx, oldM, newM)
+			rejected(t, err, pathRestore, msgImmutable)
+		})
+		t.Run("rejects clearing the restore", func(t *testing.T) {
+			_, err := validator.ValidateUpdate(ctx, restored(), liveMember())
+			rejected(t, err, pathRestore, msgImmutable)
 		})
 	})
 
