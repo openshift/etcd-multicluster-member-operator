@@ -794,34 +794,136 @@ func renderedCanonical(v any) string {
 
 // renderedPodMatchesRender reports whether the live pod carries the
 // process-shaping fields of the freshly rendered template: the pod's
-// priority and, by their rendered fields compared in canonical JSON,
-// the etcd container (image, command, args, env, mounts, resources,
-// probe) and the volumes it mounts. It is the structural half of the
-// applied-configuration proof — the pod's stored template-hash
-// annotation says which render generation created it, and this says
-// what it runs now, so an in-place spec change cannot ride a matching
-// annotation.
+// priority and automount opt-out, and by their rendered fields compared
+// in canonical JSON, the etcd container (image, command, args, env,
+// mounts, resources, probe) and the volumes it mounts. It is the
+// structural half of the applied-configuration proof — the pod's stored
+// template-hash annotation says which render generation created it, and
+// this says what it runs now, so an in-place spec change cannot ride a
+// matching annotation.
+//
+// The live pod of a member that did not opt out of the service-account
+// token carries what a real API server's admission added on create: the
+// ServiceAccount plugin's projected credential volume and its mount in
+// every container (#15 RM). The render never carries them, so exactly
+// that projection — and nothing else — is excused here (see
+// admittedAPIAccessNames). Every operator-owned volume and mount must
+// then match the render one for one, in order, by its rendered identity,
+// so a shadow or overlapping data, TLS, bootstrap or restore mount, or a
+// volume wearing the injected name but not the plugin's shape, still
+// fails the proof.
 func renderedPodMatchesRender(live, desired *corev1.Pod) bool {
 	if live.Spec.PriorityClassName != desired.Spec.PriorityClassName {
 		return false
 	}
-	if len(live.Spec.Containers) != len(desired.Spec.Containers) ||
-		len(live.Spec.Volumes) != len(desired.Spec.Volumes) {
+	if !equality.Semantic.DeepEqual(live.Spec.AutomountServiceAccountToken,
+		desired.Spec.AutomountServiceAccountToken) {
 		return false
 	}
+	injected := admittedAPIAccessNames(live)
+	liveContainers := make([]corev1.Container, 0, len(live.Spec.Containers))
 	for i := range live.Spec.Containers {
-		if renderedCanonical(renderedContainer(live.Spec.Containers[i])) !=
+		// A copy: the live object belongs to the client's cache and must
+		// not be mutated, and the mounts are filtered below.
+		c := *live.Spec.Containers[i].DeepCopy()
+		mounts := make([]corev1.VolumeMount, 0, len(c.VolumeMounts))
+		for _, mnt := range c.VolumeMounts {
+			if injected[mnt.Name] && mnt.MountPath == serviceAccountMountPath && mnt.ReadOnly {
+				continue
+			}
+			mounts = append(mounts, mnt)
+		}
+		c.VolumeMounts = mounts
+		liveContainers = append(liveContainers, c)
+	}
+	liveVolumes := make([]corev1.Volume, 0, len(live.Spec.Volumes))
+	for i := range live.Spec.Volumes {
+		if injected[live.Spec.Volumes[i].Name] {
+			continue
+		}
+		liveVolumes = append(liveVolumes, live.Spec.Volumes[i])
+	}
+	if len(liveContainers) != len(desired.Spec.Containers) ||
+		len(liveVolumes) != len(desired.Spec.Volumes) {
+		return false
+	}
+	for i := range liveContainers {
+		if renderedCanonical(renderedContainer(liveContainers[i])) !=
 			renderedCanonical(renderedContainer(desired.Spec.Containers[i])) {
 			return false
 		}
 	}
-	for i := range live.Spec.Volumes {
-		if renderedCanonical(renderedVolume(live.Spec.Volumes[i])) !=
+	for i := range liveVolumes {
+		if renderedCanonical(renderedVolume(liveVolumes[i])) !=
 			renderedCanonical(renderedVolume(desired.Spec.Volumes[i])) {
 			return false
 		}
 	}
 	return true
+}
+
+// kubeAPIAccessPrefix is the name prefix of the projected volume the
+// ServiceAccount admission plugin injects into every pod that did not opt
+// out of the service-account token, and serviceAccountMountPath is the
+// path it mounts the projection at in every container. Both are
+// kube-apiserver facts, not operator choices (#15 RM): the plugin picks
+// a random suffix after the prefix and always mounts read-only.
+const (
+	kubeAPIAccessPrefix     = "kube-api-access-"
+	serviceAccountMountPath = "/var/run/secrets/kubernetes.io/serviceaccount"
+)
+
+// isAdmittedAPIAccessVolume reports whether v is the ServiceAccount
+// admission plugin's injected credential projection: a projected volume
+// under the reserved kube-api-access- name whose sources are only the
+// plugin's own — a service-account token, the plane's root-CA ConfigMap
+// and the namespace downward API — with the token actually present. A
+// projection without a token source, or carrying anything else (a
+// projected Secret, an unknown source), is not the plugin's work
+// whatever its name, and is not excused from the render comparison.
+func isAdmittedAPIAccessVolume(v corev1.Volume) bool {
+	if !strings.HasPrefix(v.Name, kubeAPIAccessPrefix) || v.Projected == nil {
+		return false
+	}
+	sawToken := false
+	for _, src := range v.Projected.Sources {
+		switch {
+		case src.ServiceAccountToken != nil:
+			sawToken = true
+		case src.ConfigMap != nil:
+			// The plane's root CA bundle; its name and items vary by cluster.
+		case src.DownwardAPI != nil:
+			// The pod's namespace.
+		default:
+			return false
+		}
+	}
+	return sawToken
+}
+
+// admittedAPIAccessNames returns the names of the live pod's volumes that
+// the ServiceAccount admission plugin injected AND that are mounted,
+// read-only, at the well-known service-account path in a main container.
+// The plugin always mounts its projection exactly so; a volume wearing
+// the injected shape but mounted elsewhere — shadowing the data, TLS,
+// bootstrap or restore mounts — or not mounted at all is not admitted
+// defaulting, keeps its place in the comparison, and fails the proof.
+func admittedAPIAccessNames(pod *corev1.Pod) map[string]bool {
+	names := map[string]bool{}
+	for i := range pod.Spec.Volumes {
+		v := &pod.Spec.Volumes[i]
+		if !isAdmittedAPIAccessVolume(*v) {
+			continue
+		}
+		for j := range pod.Spec.Containers {
+			for _, mnt := range pod.Spec.Containers[j].VolumeMounts {
+				if mnt.Name == v.Name && mnt.MountPath == serviceAccountMountPath && mnt.ReadOnly {
+					names[v.Name] = true
+				}
+			}
+		}
+	}
+	return names
 }
 
 // record emits an event unless no recorder is configured (unit tests).
@@ -1375,6 +1477,7 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32, r
 		},
 	}
 	priorityClassName := ""
+	var automountToken *bool
 	// The effective workload configuration (#15): the canonical tuning
 	// flags, the resolved requests (and optional limits) and the pod's
 	// priority, on every launch — bootstrap, restore, restart and
@@ -1386,6 +1489,14 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32, r
 		etcdArgs = append(etcdArgs, resolved.EtcdArgs()...)
 		resources = resolved.Resources()
 		priorityClassName = resolved.PriorityClassName
+		// A tuned member also opts out of the service-account token the
+		// ServiceAccount admission plugin would otherwise project into the
+		// pod: etcd serves its peers and clients over its own mTLS and
+		// reads nothing from the Kubernetes API, so the credential is pure
+		// exposure. A legacy member keeps the zero value — nil — so its
+		// rendered spec, and podTemplateHash with it, stays byte for byte
+		// what an older operator rendered (#15 RM).
+		automountToken = new(false)
 	}
 
 	wiped := "true"
@@ -1485,10 +1596,11 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32, r
 			Labels:      memberLabels(m),
 		},
 		Spec: corev1.PodSpec{
-			DNSPolicy:         corev1.DNSClusterFirst,
-			NodeSelector:      nodeSelector,
-			Affinity:          &corev1.Affinity{NodeAffinity: nodeAffinity, PodAntiAffinity: memberAntiAffinity()},
-			PriorityClassName: priorityClassName,
+			DNSPolicy:                    corev1.DNSClusterFirst,
+			NodeSelector:                 nodeSelector,
+			Affinity:                     &corev1.Affinity{NodeAffinity: nodeAffinity, PodAntiAffinity: memberAntiAffinity()},
+			PriorityClassName:            priorityClassName,
+			AutomountServiceAccountToken: automountToken,
 			// The etcd-version stamp is the FIRST init container (#44), the
 			// data wipe the second (#4) — founders and joiners alike.
 			InitContainers: []corev1.Container{etcdVersionInit(m.Spec.Image), dataWipeInitContainer(m.Spec.Image)},

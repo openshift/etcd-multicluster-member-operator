@@ -203,6 +203,88 @@ var _ = Describe("Observed applied configuration identity (#15)", func() {
 		Expect(getMember(m).Status.AppliedConfigHash).To(Equal(baselineIdentity))
 	})
 
+	// reAdmit swaps the reconciler-created pod for a copy as a real API
+	// server would have persisted it at CREATE (the kind-dp1 observation,
+	// #15 RM): the ServiceAccount plugin's serviceAccountName defaulting
+	// and, when injectToken is set, its projected credential volume and
+	// mount, plus the kubelet-visible defaulting (admitted). envtest
+	// disables the plugin and forbids volume updates on a standing pod, so
+	// the swap is done by recreate; mutate may bend the admitted shape
+	// further before the create.
+	reAdmit := func(m *memberv1alpha1.Member, injectToken bool, mutate func(*corev1.Pod)) {
+		pod := getPod(m)
+		live := admitted(pod, injectToken)
+		live.Spec.ServiceAccountName = "default"
+		if mutate != nil {
+			mutate(live)
+		}
+		Expect(k8sClient.Delete(ctx, pod, crclient.GracePeriodSeconds(0))).To(Succeed())
+		podKey := types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}
+		Eventually(func() bool {
+			var gone corev1.Pod
+			return errors.IsNotFound(k8sClient.Get(ctx, podKey, &gone))
+		}, "10s").Should(BeTrue())
+		live.UID = ""
+		live.ResourceVersion = ""
+		live.CreationTimestamp = metav1.Time{}
+		Expect(k8sClient.Create(ctx, live)).To(Succeed())
+	}
+
+	It("keeps earning the identity when the API server admits the pod with the projected token volume", func() {
+		// A tuned member asks not to carry the credential, but the proof
+		// must also read through a plane that injects it anyway, not block
+		// on the benign admission defaulting.
+		m := configuredMember("applied-admitted")
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		DeferCleanup(func() { cleanup(m) })
+
+		reconcileOnce(m)
+		reAdmit(m, true, nil)
+		setPodStatus(m, true)
+		reconcileOnce(m)
+
+		Expect(getMember(m).Status.AppliedConfigHash).To(Equal(baselineIdentity),
+			"an admitted pod carrying the standard projection still proves its configuration")
+		Expect(staleConditionOf(getMember(m))).To(BeNil(),
+			"admission defaulting is not template drift")
+	})
+
+	It("withholds the identity when the injected shape shadows a controlled mount", func() {
+		// The tolerance's boundary: the projection is excused only in the
+		// plugin's own shape and at the plugin's own path. The same volume
+		// mounted over the member data dir — shadowing what the render
+		// owns — must fail the structural proof, whatever its name
+		// suggests.
+		m := configuredMember("applied-shadow")
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		DeferCleanup(func() { cleanup(m) })
+
+		reconcileOnce(m)
+		reAdmit(m, true, func(p *corev1.Pod) {
+			// The data mount is dropped and the injected projection is
+			// mounted over the member data dir instead: same mount count,
+			// unexpected source at the path.
+			mounts := p.Spec.Containers[0].VolumeMounts[:0]
+			for _, mnt := range p.Spec.Containers[0].VolumeMounts {
+				switch mnt.Name {
+				case dataClaimName:
+					continue
+				case fixtureKubeAPIAccess:
+					mnt.MountPath = memberData
+				}
+				mounts = append(mounts, mnt)
+			}
+			p.Spec.Containers[0].VolumeMounts = mounts
+		})
+		setPodStatus(m, true)
+		reconcileOnce(m)
+
+		Expect(getMember(m).Status.AppliedConfigHash).To(BeEmpty(),
+			"a pod whose data dir is shadowed by an extra mount must not be certified")
+		Expect(staleConditionOf(getMember(m))).To(BeNil(),
+			"the stored hash still matches; the structural gate refused, as with a tamper")
+	})
+
 	It("clears the identity across a pod recreation and re-earns it under the new UID", func() {
 		m := configuredMember("applied-recreate")
 		Expect(k8sClient.Create(ctx, m)).To(Succeed())

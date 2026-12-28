@@ -329,6 +329,8 @@ var _ = Describe("memberPod rendering", func() {
 			Expect(pod.Spec.Containers[0].Resources.Requests.Memory().String()).To(Equal("256Mi"))
 			Expect(pod.Spec.Containers[0].Resources.Limits).To(BeNil())
 			Expect(pod.Spec.PriorityClassName).To(BeEmpty())
+			Expect(pod.Spec.AutomountServiceAccountToken).To(BeNil(),
+				"the legacy digest is pinned golden; a legacy render decides nothing about the token")
 		})
 
 		It("renders the production baseline for an empty config", func() {
@@ -349,6 +351,9 @@ var _ = Describe("memberPod rendering", func() {
 			Expect(pod.Spec.Containers[0].Resources.Limits).To(BeNil(),
 				"no limits by default, the production baseline")
 			Expect(pod.Spec.PriorityClassName).To(Equal("etcd-multicluster-member"))
+			Expect(pod.Spec.AutomountServiceAccountToken).NotTo(BeNil())
+			Expect(*pod.Spec.AutomountServiceAccountToken).To(BeFalse(),
+				"the operand serves its own mTLS and needs no Kubernetes API credentials (#15 RM)")
 		})
 
 		It("renders configured tuning, limits, priority and ciphers", func() {

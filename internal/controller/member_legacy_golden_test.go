@@ -78,6 +78,9 @@ func TestLegacyRenderCarriesNoTuning(t *testing.T) {
 	if pod.Spec.PriorityClassName != "" {
 		t.Errorf("legacy render carries priority class %q; a legacy member has none", pod.Spec.PriorityClassName)
 	}
+	if pod.Spec.AutomountServiceAccountToken != nil {
+		t.Error("legacy render carries a service-account automount decision; the field must stay nil or the pinned digest above moves")
+	}
 }
 
 // legacyHostPathDigest and legacyPVCDigest are the podTemplateHash values
