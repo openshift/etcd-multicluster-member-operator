@@ -111,7 +111,7 @@ var _ = Describe("Member admission webhook", func() {
 		Expect(k8sClient.Create(ctx, m)).To(Succeed())
 		m.Spec.InitialCluster = append(m.Spec.InitialCluster,
 			memberv1alpha1.MemberPeer{Name: "cluster1-dp2", PeerURL: "https://10.89.1.220:32611"})
-		m.Spec.InitialClusterState = "existing"
+		m.Spec.InitialClusterState = stateExisting
 		Expect(k8sClient.Update(ctx, m)).To(Succeed())
 	})
 
@@ -138,6 +138,49 @@ var _ = Describe("Member admission webhook", func() {
 		m := admissionMember("cluster1-owner")
 		m.Spec.Owner = completeOwner()
 		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+	})
+
+	It("admits a founding Member created with a restore, and its re-publish", func() {
+		m := admissionMember("cluster1-restore")
+		m.Spec.Restore = memberv1alpha1.MemberRestore{SecretName: fixtureRestoreSecret}
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		Expect(k8sClient.Update(ctx, m)).To(Succeed(), "an unchanged re-publish of the restore is admitted")
+	})
+
+	It("rejects a restore on a joining Member", func() {
+		m := admissionMember("cluster1-restorejoin")
+		m.Spec.Restore = memberv1alpha1.MemberRestore{SecretName: fixtureRestoreSecret}
+		m.Spec.InitialClusterState = stateExisting
+		err := k8sClient.Create(ctx, m)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("spec.restore"))
+		Expect(err.Error()).To(ContainSubstring("founding member"))
+	})
+
+	It("rejects adding a restore to a Member born without one", func() {
+		m := admissionMember("cluster1-restoreadd")
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		m.Spec.Restore = memberv1alpha1.MemberRestore{SecretName: fixtureRestoreSecret}
+		err := k8sClient.Update(ctx, m)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("spec.restore"))
+		Expect(err.Error()).To(ContainSubstring(msgImmutable))
+	})
+
+	It("rejects changing and clearing a set restore", func() {
+		m := admissionMember("cluster1-restoremut")
+		m.Spec.Restore = memberv1alpha1.MemberRestore{SecretName: fixtureRestoreSecret}
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		m.Spec.Restore.SecretName = fixtureRestoreSecret + "-2"
+		err := k8sClient.Update(ctx, m)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("spec.restore"))
+		Expect(err.Error()).To(ContainSubstring(msgImmutable))
+		m.Spec.Restore = memberv1alpha1.MemberRestore{}
+		err = k8sClient.Update(ctx, m)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("spec.restore"))
+		Expect(err.Error()).To(ContainSubstring(msgImmutable))
 	})
 
 	It("rejects a partially populated owner", func() {

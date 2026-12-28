@@ -65,9 +65,10 @@ func SetupMemberWebhookWithManager(mgr ctrl.Manager) error {
 // MemberCustomValidator validates Member resources on the data plane they
 // live on: the projection contract (namespace is the quorum, name is the
 // member, TLS secrets named, ports defaulted, a set owner complete and
-// naming the quorum), immutability of everything
-// that pins a member's identity and storage (memberName, quorumName, image,
-// dataDir, volumeClaimTemplates, zone, ports, TLS secret names, owner — changes
+// naming the quorum, a set restore founding and naming its Secret), immutability of
+// everything that pins a member's identity and storage (memberName,
+// quorumName, image, dataDir, volumeClaimTemplates, zone, ports, TLS
+// secret names, owner, restore — changes
 // roll out through member replacement, ADR-0021/ADR-0032), and the
 // advertisement grammar of ADR-0036: it may be replaced as a whole, never
 // cleared, and always carries both an address and a nodeName. The bootstrap
@@ -181,6 +182,24 @@ func (v *MemberCustomValidator) validateProjection(ctx context.Context, obj *mem
 	// partially populated owner names no identifiable EtcdCluster, and the
 	// CRD schema rejects it before the webhook sees it — this check keeps
 	// direct calls on the validator honest.
+	//
+	// A snapshot restore is a founding-member-only act (#6): only a member
+	// booting a new cluster identity may restore a snapshot — a joining
+	// member replicates the cluster's data through Raft catch-up, and a
+	// restored joiner would fork the cluster's history. The secretName
+	// required check mirrors the owner's: the CRD schema enforces it
+	// before the webhook runs, this keeps direct calls honest.
+	if obj.Spec.Restore != (memberv1alpha1.MemberRestore{}) {
+		restorePath := field.NewPath("spec", "restore")
+		if obj.Spec.Restore.SecretName == "" {
+			errs = append(errs, field.Required(restorePath.Child("secretName"),
+				"secretName is required when restore is set"))
+		}
+		if obj.Spec.InitialClusterState == "existing" {
+			errs = append(errs, field.Invalid(restorePath, obj.Spec.Restore,
+				"restore is only for a founding member booting a new cluster identity; a joining member replicates through Raft catch-up"))
+		}
+	}
 	if obj.Spec.Owner != (memberv1alpha1.MemberOwner{}) {
 		ownerPath := field.NewPath("spec", "owner")
 		if obj.Spec.Owner.ClusterID == "" {
@@ -238,6 +257,8 @@ func validateImmutability(oldObj, newObj *memberv1alpha1.Member) error {
 			"the certificate secret names the member's PKI"},
 		{field.NewPath("spec", "owner"), oldObj.Spec.Owner != newObj.Spec.Owner, newObj.Spec.Owner,
 			"the owning EtcdCluster identity is fixed for the member's life"},
+		{field.NewPath("spec", "restore"), oldObj.Spec.Restore != newObj.Spec.Restore, newObj.Spec.Restore,
+			"the restore names the snapshot the member bootstrapped from"},
 	}
 	var errs field.ErrorList
 	for _, f := range immutable {

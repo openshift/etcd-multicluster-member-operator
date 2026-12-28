@@ -72,14 +72,28 @@ const (
 	// current template (#48, ADR-0042).
 	podHashAnnotation = "etcd-multicluster.managed.openshift.io/pod-template-hash"
 
-	// Mount points and binary paths inside the member pod (OpenShift
-	// etcd image layout, #16: etcd, etcdctl and etcdutl at /usr/bin). The
-	// etcd and sh paths live in pkg/etcdbinary, the shared
-	// version-measurement contract; etcdctl is used here only.
+	// Mount points inside the member pod (OpenShift etcd image layout,
+	// #16). The etcd, etcdctl, etcdutl, curl and sh paths live in
+	// pkg/etcdbinary, the shared binary contract.
 	caCertDir  = "/etc/etcd/tls/ca"
 	serverCert = "/etc/etcd/tls/server"
 	memberData = "/var/lib/etcd-member"
-	etcdctlBin = "/usr/bin/etcdctl"
+
+	// restoreDir is where a restoring member pod mounts the restore
+	// Secret (#6, ADR-0055): a read-only, optional volume whose url file
+	// carries the HTTPS URL of the snapshot. Optional, because the control
+	// operator deletes the Secret once the restore has succeeded — a
+	// restart then finds the restored data and never mounts a file.
+	restoreDir = "/etc/etcd/restore"
+
+	// restoreVolumeName is the pod volume mounting the restore Secret.
+	restoreVolumeName = "restore"
+
+	// restoreExpectedEnv tells the gate a snapshot restore was configured
+	// (#6): RESTORE_EXPECTED=true, set on the etcd container of a Member
+	// with spec.restore. restoreExpectedTrue is its value.
+	restoreExpectedEnv  = "RESTORE_EXPECTED"
+	restoreExpectedTrue = "true"
 
 	// etcdContainer is the member pod's operand container, and the $0 its
 	// gate script runs under.
@@ -933,10 +947,6 @@ func bootstrapReady(m *memberv1alpha1.Member) bool {
 // before they are known and they change on every re-advertise, so they travel
 // in the bootstrap ConfigMap and the gate appends them when it starts etcd.
 func bootstrapFlags(m *memberv1alpha1.Member, clientNodePort, peerNodePort int32) []string {
-	peers := make([]string, 0, len(m.Spec.InitialCluster))
-	for _, p := range m.Spec.InitialCluster {
-		peers = append(peers, fmt.Sprintf("%s=%s", p.Name, p.PeerURL))
-	}
 	clusterState := m.Spec.InitialClusterState
 	if clusterState == "" {
 		clusterState = "new" // pre-existing CRs predate the field (ADR-0019)
@@ -945,9 +955,21 @@ func bootstrapFlags(m *memberv1alpha1.Member, clientNodePort, peerNodePort int32
 	return []string{
 		fmt.Sprintf("--advertise-client-urls=https://%s:%d", addr, clientNodePort),
 		fmt.Sprintf("--initial-advertise-peer-urls=https://%s:%d", addr, peerNodePort),
-		fmt.Sprintf("--initial-cluster=%s", strings.Join(peers, ",")),
+		fmt.Sprintf("--initial-cluster=%s", strings.Join(bootstrapPeers(m), ",")),
 		fmt.Sprintf("--initial-cluster-state=%s", clusterState),
 	}
+}
+
+// bootstrapPeers renders the static initial cluster as etcd flag values:
+// name=peerURL per entry. Shared by the bootstrap flags and, comma-joined,
+// by the bootstrap ConfigMap's initial-cluster key, whose scalar the
+// snapshot restore (#6) passes to etcdutl --initial-cluster.
+func bootstrapPeers(m *memberv1alpha1.Member) []string {
+	peers := make([]string, 0, len(m.Spec.InitialCluster))
+	for _, p := range m.Spec.InitialCluster {
+		peers = append(peers, fmt.Sprintf("%s=%s", p.Name, p.PeerURL))
+	}
+	return peers
 }
 
 // bootstrapConfigMapName is the member's bootstrap ConfigMap.
@@ -955,14 +977,24 @@ func bootstrapConfigMapName(m *memberv1alpha1.Member) string {
 	return m.Spec.MemberName + "-bootstrap"
 }
 
-// bootstrapConfigMap renders the file pair the pod's gate reads: address is
-// the adopted advertised address, flags the address-bearing etcd flags. Both
-// are empty while the member has not been adopted, which keeps etcd stopped.
+// bootstrapConfigMap renders the files the pod's gate reads: address is
+// the adopted advertised address, flags the address-bearing etcd flags.
+// Both are empty while the member has not been adopted, which keeps etcd
+// stopped. Once adopted, the restore metadata follows (#6): member-name,
+// peer-url, initial-cluster and initial-cluster-token as clean scalars, so
+// the gate's snapshot restore passes them to etcdutl without parsing the
+// flag lines apart; they are absent — like address and flags are empty —
+// until adoption, and a member that restores nothing never reads them.
 func bootstrapConfigMap(m *memberv1alpha1.Member, clientNodePort, peerNodePort int32) *corev1.ConfigMap {
 	data := map[string]string{"address": "", "flags": ""}
 	if bootstrapReady(m) {
-		data["address"] = m.Spec.Advertisement.Address
+		addr := m.Spec.Advertisement.Address
+		data["address"] = addr
 		data["flags"] = strings.Join(bootstrapFlags(m, clientNodePort, peerNodePort), "\n") + "\n"
+		data["member-name"] = m.Spec.MemberName
+		data["peer-url"] = fmt.Sprintf("https://%s:%d", addr, peerNodePort)
+		data["initial-cluster"] = strings.Join(bootstrapPeers(m), ",")
+		data["initial-cluster-token"] = m.Spec.InitialClusterToken
 	}
 	return &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1012,8 +1044,33 @@ func (r *MemberReconciler) ensureBootstrapConfigMap(ctx context.Context, m *memb
 // changed — the address yet, so the loop waits and logs the state once.
 // Running the same script on every container start covers first start, a
 // restarted container and a recreated pod alike. The OpenShift etcd image
-// ships sh, cat and find (the data wipe already relies on them); the script
-// adds no tool beyond them and no image to the supply chain.
+// ships sh, cat, curl and find (the data wipe already relies on sh and
+// find); the script adds no tool beyond them and no image to the supply
+// chain.
+//
+// Between the bootstrap wait and the exec, the script restores the snapshot
+// of a member created with spec.restore (#6, ADR-0055): by then the data
+// wipe has stamped the member UID marker and the bootstrap ConfigMap
+// carries the adopted address and, as scalars, the restore metadata. The
+// restore fires only while the member has no database of its own
+// (member/snap/db absent), which makes it idempotent: once the snapshot is
+// in, every later start — including one after the control operator deleted
+// the short-lived Secret — skips straight to etcd. The member UID marker is
+// never touched, the snapshot stages under .restore-staging on the member's
+// own data volume (never the container's root filesystem), and an S3 XML
+// error document — what a failed presigned download returns — fails closed
+// instead of restoring garbage. The RESTORE_EXPECTED environment variable
+// (set when spec.restore is configured) closes the startup race: the pod
+// may start before the control operator has written the restore Secret, and
+// a member that asked for a snapshot must never boot an empty database, so
+// the gate waits for the URL file to appear instead of starting etcd.
+//
+// The URL the Secret carries is a SigV4 presigned request, so its query
+// string holds X-Amz-Signature and X-Amz-Security-Token credentials. curl
+// needs the full URL, but the gate's log lines never print it: every
+// message names the object with the query string stripped
+// (url_redacted="${url%%\?*}"), so a failed download or a successful
+// restore cannot leak the presign material into pod logs.
 const gateScript = `dir=` + bootstrapDir + `
 last=""
 while :; do
@@ -1031,6 +1088,70 @@ done
 while IFS= read -r flag; do
   if [ -n "$flag" ]; then set -- "$@" "$flag"; fi
 done < "$dir/flags"
+data_dir=` + memberData + `
+restore_url=` + restoreDir + `/` + memberv1alpha1.RestoreSecretURLKey + `
+if [ ! -f "$data_dir/member/snap/db" ]; then
+  url=""
+  while :; do
+    if [ -s "$restore_url" ]; then
+      url="$(cat "$restore_url")"
+      break
+    fi
+    if [ "$RESTORE_EXPECTED" != "true" ]; then
+      break
+    fi
+    msg="waiting for restore snapshot secret URL"
+    if [ "$msg" != "$last" ]; then echo "$msg"; last="$msg"; fi
+    sleep 2
+  done
+  if [ -n "$url" ]; then
+    url_redacted="${url%%\?*}"
+    staging="$data_dir/.restore-staging"
+    rm -rf "$staging"
+    mkdir -p "$staging"
+    if ! ` + etcdbinary.CurlBin + ` -fsSL --retry 3 --retry-delay 2 -o "$staging/snapshot.db" "$url"; then
+      echo "snapshot download from $url_redacted failed" >&2
+      rm -rf "$staging"
+      exit 1
+    fi
+    if [ "$(head -c 5 "$staging/snapshot.db")" = "<?xml" ]; then
+      echo "snapshot download from $url_redacted returned an XML error document, not an etcd snapshot" >&2
+      rm -rf "$staging"
+      exit 1
+    fi
+    restore_bin=` + etcdbinary.EtcdutlBin + `
+    if [ ! -x "$restore_bin" ]; then
+      restore_bin=` + etcdbinary.EtcdctlBin + `
+      ETCDCTL_API=3
+      export ETCDCTL_API
+    fi
+    if ! "$restore_bin" snapshot status "$staging/snapshot.db" -w table; then
+      echo "snapshot status check of the downloaded file failed" >&2
+      rm -rf "$staging"
+      exit 1
+    fi
+    if ! "$restore_bin" snapshot restore "$staging/snapshot.db" \
+      --data-dir="$staging/data" \
+      --name="$(cat "$dir/member-name")" \
+      --initial-advertise-peer-urls="$(cat "$dir/peer-url")" \
+      --initial-cluster="$(cat "$dir/initial-cluster")" \
+      --initial-cluster-token="$(cat "$dir/initial-cluster-token")" \
+      --bump-revision=1000000000 \
+      --mark-compacted; then
+      echo "snapshot restore failed" >&2
+      rm -rf "$staging"
+      exit 1
+    fi
+    rm -rf "$data_dir/member"
+    if ! mv "$staging/data/member" "$data_dir/member"; then
+      echo "moving the restored member directory into $data_dir failed" >&2
+      rm -rf "$staging"
+      exit 1
+    fi
+    rm -rf "$staging"
+    echo "restored snapshot from $url_redacted into $data_dir"
+  fi
+fi
 echo "starting etcd on $want"
 exec ` + etcdbinary.EtcdBin + ` "$@"`
 
@@ -1151,6 +1272,75 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32, r
 		annotations[memberv1alpha1.AnnotationReplacedFrom] = replacedFrom
 	}
 
+	volumes := []corev1.Volume{
+		{
+			Name: "ca",
+			VolumeSource: corev1.VolumeSource{
+				Secret: &corev1.SecretVolumeSource{
+					SecretName: m.Spec.TLS.CASecretName,
+					Items: []corev1.KeyToPath{
+						{Key: "ca.crt", Path: "ca.crt"},
+					},
+				},
+			},
+		},
+		{
+			Name: "server",
+			VolumeSource: corev1.VolumeSource{
+				Secret: &corev1.SecretVolumeSource{
+					SecretName: m.Spec.TLS.CertSecretName,
+					Items: []corev1.KeyToPath{
+						{Key: "tls.crt", Path: "tls.crt"},
+						{Key: "tls.key", Path: "tls.key"},
+					},
+				},
+			},
+		},
+		{
+			Name: "bootstrap",
+			VolumeSource: corev1.VolumeSource{
+				ConfigMap: &corev1.ConfigMapVolumeSource{
+					LocalObjectReference: corev1.LocalObjectReference{Name: bootstrapConfigMapName(m)},
+				},
+			},
+		},
+		dataVolume,
+	}
+	volumeMounts := []corev1.VolumeMount{
+		{Name: "ca", MountPath: caCertDir, ReadOnly: true},
+		{Name: "server", MountPath: serverCert, ReadOnly: true},
+		{Name: "bootstrap", MountPath: bootstrapDir, ReadOnly: true},
+		{Name: "data", MountPath: memberData},
+	}
+	env := []corev1.EnvVar{
+		{Name: "ETCDCTL_API", Value: "3"},
+		nodeIPEnv(),
+	}
+	// A member created to restore a snapshot (#6, ADR-0055) mounts the
+	// restore Secret — optional, because the control operator deletes it
+	// once the restore has succeeded, and a required volume would then
+	// wedge every restart and drift the rendered spec — and carries
+	// RESTORE_EXPECTED so the gate fails closed: it waits for the URL file
+	// rather than booting an empty database while the Secret does not
+	// exist yet. The env var stays for the member's life (spec.restore is
+	// immutable), and once member/snap/db exists the gate skips the
+	// restore, so the wait only ever guards the first start.
+	if m.Spec.Restore.SecretName != "" {
+		volumes = append(volumes, corev1.Volume{
+			Name: restoreVolumeName,
+			VolumeSource: corev1.VolumeSource{
+				Secret: &corev1.SecretVolumeSource{
+					SecretName: m.Spec.Restore.SecretName,
+					Optional:   new(true),
+				},
+			},
+		})
+		volumeMounts = append(volumeMounts, corev1.VolumeMount{
+			Name: restoreVolumeName, MountPath: restoreDir, ReadOnly: true,
+		})
+		env = append(env, corev1.EnvVar{Name: restoreExpectedEnv, Value: restoreExpectedTrue})
+	}
+
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        m.Spec.MemberName,
@@ -1165,55 +1355,14 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32, r
 			// The etcd-version stamp is the FIRST init container (#44), the
 			// data wipe the second (#4) — founders and joiners alike.
 			InitContainers: []corev1.Container{etcdVersionInit(m.Spec.Image), dataWipeInitContainer(m.Spec.Image)},
-			Volumes: []corev1.Volume{
-				{
-					Name: "ca",
-					VolumeSource: corev1.VolumeSource{
-						Secret: &corev1.SecretVolumeSource{
-							SecretName: m.Spec.TLS.CASecretName,
-							Items: []corev1.KeyToPath{
-								{Key: "ca.crt", Path: "ca.crt"},
-							},
-						},
-					},
-				},
-				{
-					Name: "server",
-					VolumeSource: corev1.VolumeSource{
-						Secret: &corev1.SecretVolumeSource{
-							SecretName: m.Spec.TLS.CertSecretName,
-							Items: []corev1.KeyToPath{
-								{Key: "tls.crt", Path: "tls.crt"},
-								{Key: "tls.key", Path: "tls.key"},
-							},
-						},
-					},
-				},
-				{
-					Name: "bootstrap",
-					VolumeSource: corev1.VolumeSource{
-						ConfigMap: &corev1.ConfigMapVolumeSource{
-							LocalObjectReference: corev1.LocalObjectReference{Name: bootstrapConfigMapName(m)},
-						},
-					},
-				},
-				dataVolume,
-			},
+			Volumes:        volumes,
 			Containers: []corev1.Container{{
-				Name:    etcdContainer,
-				Image:   m.Spec.Image,
-				Command: []string{etcdbinary.ShBin, "-c", gateScript, etcdContainer},
-				Args:    etcdArgs,
-				Env: []corev1.EnvVar{
-					{Name: "ETCDCTL_API", Value: "3"},
-					nodeIPEnv(),
-				},
-				VolumeMounts: []corev1.VolumeMount{
-					{Name: "ca", MountPath: caCertDir, ReadOnly: true},
-					{Name: "server", MountPath: serverCert, ReadOnly: true},
-					{Name: "bootstrap", MountPath: bootstrapDir, ReadOnly: true},
-					{Name: "data", MountPath: memberData},
-				},
+				Name:         etcdContainer,
+				Image:        m.Spec.Image,
+				Command:      []string{etcdbinary.ShBin, "-c", gateScript, etcdContainer},
+				Args:         etcdArgs,
+				Env:          env,
+				VolumeMounts: volumeMounts,
 				Resources: corev1.ResourceRequirements{
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU:    resource.MustParse("100m"),
@@ -1231,7 +1380,7 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32, r
 							// it with.
 							Command: []string{etcdbinary.ShBin, "-c", fmt.Sprintf(
 								`exec %s --endpoints="https://${NODE_IP}:%d" --cacert=%s/ca.crt --cert=%s/tls.crt --key=%s/tls.key endpoint health`,
-								etcdctlBin, clientNodePort, caCertDir, serverCert, serverCert)},
+								etcdbinary.EtcdctlBin, clientNodePort, caCertDir, serverCert, serverCert)},
 						},
 					},
 					PeriodSeconds: 5,
