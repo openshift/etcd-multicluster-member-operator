@@ -57,6 +57,16 @@ const (
 	// pod exists, so a failed pod create cannot lose it.
 	annRetainedFromUID = "etcd-multicluster.managed.openshift.io/retained-from-uid"
 
+	// annRetainedDataOf, on a Member, names the UID of the member whose
+	// retained data this Member may ALSO keep (#15): control stamps it on
+	// the successor of an in-place ROLLBACK — the UID the failed successor
+	// replaced — because a failed successor whose pod never ran never
+	// re-marked the retained data, which still carries the original
+	// predecessor's marker. The member's pod carries it for the data wipe,
+	// which keeps data marked with exactly that UID; any other data is wiped
+	// as before.
+	annRetainedDataOf = "etcd-multicluster.managed.openshift.io/retained-data-of"
+
 	// cleanupPoll is the requeue interval while the member pod stops.
 	cleanupPoll = 3 * time.Second
 )
@@ -83,9 +93,24 @@ func (r *MemberReconciler) finalize(ctx context.Context, m *memberv1alpha1.Membe
 	var pod corev1.Pod
 	err := r.Get(ctx, types.NamespacedName{Namespace: m.Namespace, Name: m.Spec.MemberName}, &pod)
 	switch {
+	case err == nil && !podControlledBy(&pod, m):
+		// A same-name pod this Member does not control (#15) is never
+		// deleted here, and the Member is not released past it: whether it
+		// writes this member's data cannot be known, so the data's fate is
+		// not decided while it stands. A previous incarnation's pod goes
+		// with its owner; anything else needs a human. Nothing else is
+		// touched — not the Service, not the claims.
+		r.record(m, "Warning", reasonPodOwnershipUnknown, fmt.Sprintf(
+			"Deletion of Member %s/%s waits: pod %s carries %s, not this Member (UID %s); it is not deleted, and the data is neither cleaned nor retained until the name is free",
+			m.Namespace, m.Name, pod.Name, describeController(&pod), m.UID))
+		return ctrl.Result{RequeueAfter: cleanupPoll}, nil
 	case err == nil:
 		if pod.DeletionTimestamp.IsZero() {
-			if err := r.Delete(ctx, &pod); client.IgnoreNotFound(err) != nil {
+			// UID-preconditioned: the delete lands only on the pod this
+			// Member was just proven to control, never a same-name pod
+			// that replaced it since the read.
+			uid := pod.UID
+			if err := r.Delete(ctx, &pod, client.Preconditions{UID: &uid}); client.IgnoreNotFound(err) != nil {
 				return ctrl.Result{}, err
 			}
 		}

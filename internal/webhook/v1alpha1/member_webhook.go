@@ -24,6 +24,7 @@ package v1alpha1
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -70,7 +71,8 @@ func SetupMemberWebhookWithManager(mgr ctrl.Manager) error {
 // effective workload configuration the renderer can launch), immutability
 // of everything that pins a member's identity, storage and tuning
 // (memberName, quorumName, image, dataDir, volumeClaimTemplates, zone,
-// ports, TLS secret names, owner, restore, effectiveConfig — changes
+// ports, TLS secret names, owner, restore, effectiveConfig,
+// verifiedArchitectures — changes
 // roll out through member replacement, ADR-0021/ADR-0032), and the
 // advertisement grammar of ADR-0036: it may be replaced as a whole, never
 // cleared, and always carries both an address and a nodeName. The bootstrap
@@ -225,6 +227,10 @@ func (v *MemberCustomValidator) validateProjection(ctx context.Context, obj *mem
 	if cfg := obj.Spec.EffectiveConfig; cfg != nil {
 		errs = append(errs, effectiveconfig.Validate(cfg)...)
 	}
+	// The verified architectures are validated on those same terms (#15):
+	// the CRD's set and allowlist rules reject the same input first; this
+	// keeps direct calls on the validator honest too.
+	errs = append(errs, memberv1alpha1.ValidateVerifiedArchitectures(obj.Spec.VerifiedArchitectures)...)
 	if len(errs) == 0 {
 		return nil
 	}
@@ -271,6 +277,10 @@ func validateImmutability(oldObj, newObj *memberv1alpha1.Member) error {
 		{field.NewPath("spec", "effectiveConfig"),
 			!equality.Semantic.DeepEqual(oldObj.Spec.EffectiveConfig, newObj.Spec.EffectiveConfig), newObj.Spec.EffectiveConfig,
 			"the effective workload configuration is resolved at member creation (#15)"},
+		{field.NewPath("spec", "verifiedArchitectures"),
+			verifiedArchitecturesChanged(oldObj.Spec.VerifiedArchitectures, newObj.Spec.VerifiedArchitectures),
+			newObj.Spec.VerifiedArchitectures,
+			"the verified architectures are the member's platform contract, set by the control operator's probe (#15)"},
 	}
 	var errs field.ErrorList
 	for _, f := range immutable {
@@ -283,6 +293,23 @@ func validateImmutability(oldObj, newObj *memberv1alpha1.Member) error {
 		return nil
 	}
 	return apierrors.NewInvalid(memberGroupKind, newObj.Name, errs)
+}
+
+// verifiedArchitecturesChanged compares the two renders of the immutable
+// spec.verifiedArchitectures as the set the field is (#15): a nil and an
+// empty list are both unset, and the order of a set never carried
+// meaning, so only a value that came or went is a change — a control
+// operator that re-publishes its list in another order stays admitted.
+func verifiedArchitecturesChanged(oldArchs, newArchs []string) bool {
+	if len(oldArchs) == 0 && len(newArchs) == 0 {
+		return false
+	}
+	sortedCopy := func(archs []string) []string {
+		out := slices.Clone(archs)
+		slices.Sort(out)
+		return out
+	}
+	return !slices.Equal(sortedCopy(oldArchs), sortedCopy(newArchs))
 }
 
 // validateRetentionLatch enforces the one-way data-retention latch (#42):

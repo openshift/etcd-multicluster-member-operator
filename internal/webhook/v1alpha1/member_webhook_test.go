@@ -85,6 +85,10 @@ const (
 	// rejection messages (#15).
 	pathEffectiveConfig = "spec.effectiveConfig"
 
+	// pathVerifiedArchitectures is the platform scheduling restriction
+	// path in rejection messages (#15).
+	pathVerifiedArchitectures = "spec.verifiedArchitectures"
+
 	// Assertion fragments that recur across the tables.
 	pathQuorumName = "spec.quorumName"
 	pathMemberName = "spec.memberName"
@@ -348,6 +352,35 @@ func TestValidateCreate(t *testing.T) {
 			m.Spec.EffectiveConfig.CPULimitMillis = 299
 			_, err := validator.ValidateCreate(ctx, m)
 			rejected(t, err, pathEffectiveConfig, "greater than or equal to cpuRequestMillis")
+		})
+	})
+
+	t.Run("verified architectures (#15)", func(t *testing.T) {
+		t.Run("accepts a single verified architecture", func(t *testing.T) {
+			m := liveMember()
+			m.Spec.VerifiedArchitectures = []string{memberv1alpha1.ArchAMD64}
+			if _, err := validator.ValidateCreate(ctx, m); err != nil {
+				t.Errorf("expected a single verified architecture to be admitted, got %v", err)
+			}
+		})
+		t.Run("accepts a set of verified architectures", func(t *testing.T) {
+			m := liveMember()
+			m.Spec.VerifiedArchitectures = []string{memberv1alpha1.ArchAMD64, memberv1alpha1.ArchARM64}
+			if _, err := validator.ValidateCreate(ctx, m); err != nil {
+				t.Errorf("expected a set of verified architectures to be admitted, got %v", err)
+			}
+		})
+		t.Run("rejects an unsupported architecture", func(t *testing.T) {
+			m := liveMember()
+			m.Spec.VerifiedArchitectures = []string{"riscv64"}
+			_, err := validator.ValidateCreate(ctx, m)
+			rejected(t, err, pathVerifiedArchitectures, "Unsupported value")
+		})
+		t.Run("rejects a duplicate architecture", func(t *testing.T) {
+			m := liveMember()
+			m.Spec.VerifiedArchitectures = []string{memberv1alpha1.ArchAMD64, memberv1alpha1.ArchAMD64}
+			_, err := validator.ValidateCreate(ctx, m)
+			rejected(t, err, pathVerifiedArchitectures, "Duplicate value")
 		})
 	})
 
@@ -616,6 +649,53 @@ func TestValidateUpdate(t *testing.T) {
 					rejected(t, err, pathEffectiveConfig, msgImmutable)
 				})
 			}
+		})
+	})
+
+	t.Run("verified architectures (#15)", func(t *testing.T) {
+		restricted := func() *memberv1alpha1.Member {
+			m := liveMember()
+			m.Spec.VerifiedArchitectures = []string{memberv1alpha1.ArchAMD64, memberv1alpha1.ArchARM64}
+			return m
+		}
+		t.Run("admits an unchanged set on a re-publish", func(t *testing.T) {
+			// What control does every reconcile; a false reject here breaks
+			// the whole system.
+			if _, err := validator.ValidateUpdate(ctx, restricted(), restricted()); err != nil {
+				t.Errorf("expected an unchanged verifiedArchitectures to be admitted, got %v", err)
+			}
+		})
+		t.Run("admits a re-publish in another order: the field is a set", func(t *testing.T) {
+			oldM, newM := restricted(), restricted()
+			newM.Spec.VerifiedArchitectures = []string{memberv1alpha1.ArchARM64, memberv1alpha1.ArchAMD64}
+			if _, err := validator.ValidateUpdate(ctx, oldM, newM); err != nil {
+				t.Errorf("expected a reordered set to be admitted, got %v", err)
+			}
+		})
+		t.Run("admits an empty list on a Member born without the field", func(t *testing.T) {
+			oldM, newM := liveMember(), liveMember()
+			newM.Spec.VerifiedArchitectures = []string{}
+			if _, err := validator.ValidateUpdate(ctx, oldM, newM); err != nil {
+				t.Errorf("expected nil and empty to mean the same unset state, got %v", err)
+			}
+		})
+		t.Run("rejects adding an architecture to a Member born without one", func(t *testing.T) {
+			_, err := validator.ValidateUpdate(ctx, liveMember(), restricted())
+			rejected(t, err, pathVerifiedArchitectures, msgImmutable)
+		})
+		t.Run("rejects clearing a set restriction", func(t *testing.T) {
+			_, err := validator.ValidateUpdate(ctx, restricted(), liveMember())
+			rejected(t, err, pathVerifiedArchitectures, msgImmutable)
+		})
+		t.Run("rejects changing and growing a set restriction", func(t *testing.T) {
+			oldM, newM := restricted(), restricted()
+			newM.Spec.VerifiedArchitectures = []string{memberv1alpha1.ArchPPC64LE}
+			_, err := validator.ValidateUpdate(ctx, oldM, newM)
+			rejected(t, err, pathVerifiedArchitectures, msgImmutable)
+
+			newM.Spec.VerifiedArchitectures = []string{memberv1alpha1.ArchAMD64, memberv1alpha1.ArchARM64, memberv1alpha1.ArchS390X}
+			_, err = validator.ValidateUpdate(ctx, oldM, newM)
+			rejected(t, err, pathVerifiedArchitectures, msgImmutable)
 		})
 	})
 

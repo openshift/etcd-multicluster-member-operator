@@ -46,6 +46,9 @@ const (
 	fixtureMemberName = "cluster1-dp2"
 	// fixturePredecessorUID is the UID of the Member a fixture replaced.
 	fixturePredecessorUID = "uid-predecessor"
+	// fixtureFailedSuccessorUID is the UID of the failed successor a
+	// rollback fixture replaced (#15).
+	fixtureFailedSuccessorUID = "uid-failed-successor"
 	// fixtureRestoreSecret names the restore Secret a restoring fixture
 	// carries (#6): the fixed namespace-local name.
 	fixtureRestoreSecret = "restore-snapshot"

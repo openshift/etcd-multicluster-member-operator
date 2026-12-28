@@ -155,6 +155,53 @@ type MemberSpec struct {
 	// +kubebuilder:validation:MaxLength=253
 	Zone string `json:"zone,omitempty"`
 
+	// verifiedArchitectures is the member's platform scheduling
+	// restriction: the linux GOARCH values — the kubernetes.io/arch node
+	// label values — on which the member's image has been verified to run
+	// the member's etcd arguments. It is written once at member creation
+	// by the control operator and is immutable for the member's life:
+	// architecture changes roll out through member replacement, exactly
+	// like image changes. The data-plane operator projects it as native
+	// scheduler constraints on every workload it renders for the member —
+	// the one member pod of a first start, a restart, a snapshot restore
+	// and a replacement alike. A single architecture renders as
+	// kubernetes.io/os=linux and kubernetes.io/arch entries of the pod's
+	// nodeSelector, ANDed with the zone and the hostPath hostname pin; a
+	// set of architectures renders the same kubernetes.io/os=linux entry
+	// plus a required node affinity whose one term admits any listed
+	// architecture — the only OR-ed term in the render, so every term a
+	// node can match on still enforces the restriction. The restriction
+	// is purely additive: the zone, the hostPath hostname pin and a
+	// PVC-backed member's preferred node affinity are preserved
+	// unchanged. When omitted, the member carries no architecture
+	// restriction and renders byte for byte what a Member created before
+	// this field existed rendered. The list must contain at least one and
+	// at most four entries, with no duplicates; each entry must be one of
+	// the supported linux GOARCH values: amd64, arm64, ppc64le or s390x.
+	//
+	// + ---
+	//
+	// #15: the receiving half of the destination contract between the two
+	// operators. The control operator runs the image+arguments probe and
+	// lists here exactly the architectures it verified — a non-founder
+	// replacement may only carry architectures the probe passed; the
+	// data plane cannot verify the probe itself, so admission checks the
+	// syntax and this projection enforces the result. There are no
+	// user-facing EtcdCluster knobs for it: what control projects is
+	// decided by its own probe, never by a user. Supporting another
+	// architecture is a coordinated API change: the CRD allowlist below
+	// and SupportedVerifiedArchitectures state the same values and move
+	// together.
+	//
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=4
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=8
+	// +kubebuilder:validation:XValidation:rule=`self.all(a, a in ['amd64','arm64','ppc64le','s390x'])`,message="each verifiedArchitecture must be one of the supported linux GOARCH values: amd64, arm64, ppc64le, s390x"
+	VerifiedArchitectures []string `json:"verifiedArchitectures,omitempty"`
+
 	// advertisement is the address the member serves on and the node that
 	// address belongs to: the control operator's agreed decision, as opposed to
 	// status.nodeName and status.nodeIP, which are the data-plane operator's

@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -32,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/record"
@@ -65,6 +67,14 @@ const (
 	// hostnameLabel is the well-known node label a member is pinned or
 	// attracted to by its adopted node name.
 	hostnameLabel = "kubernetes.io/hostname"
+
+	// osLabel and archLabel are the well-known node labels the verified
+	// architectures restriction matches against (#15): kubernetes.io/os —
+	// always linux, the OS the control operator's image+arguments probe
+	// verified — and kubernetes.io/arch, the GOARCH values
+	// spec.verifiedArchitectures names.
+	osLabel   = "kubernetes.io/os"
+	archLabel = "kubernetes.io/arch"
 
 	// podHashAnnotation carries a hash of the rendered pod spec. Drift
 	// between it and the live pod is REPORTED (PodTemplateStale) and
@@ -229,18 +239,11 @@ func (r *MemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return r.reconcilePaused(ctx, &member)
 	}
 
-	// Fail closed on an effective configuration the renderer cannot launch
-	// (#15). The CRD schema and the admission webhook reject it first, but
-	// a Member that slipped past them — a webhook outage, an older CRD —
-	// must never have a pod shaped by a config the renderer does not
-	// support, so nothing is created below: no Service, PVC, ConfigMap or
-	// Pod. The error requeues with backoff; the event says why.
-	if cfg := member.Spec.EffectiveConfig; cfg != nil {
-		if errs := effectiveconfig.Validate(cfg); len(errs) > 0 {
-			err := fmt.Errorf("invalid spec.effectiveConfig: %s", errs.ToAggregate())
-			r.record(&member, "Warning", "EffectiveConfigInvalid", err.Error())
-			return ctrl.Result{}, err
-		}
+	// Fail closed on a spec the renderer cannot launch (#15): nothing is
+	// created below — no Service, PVC, ConfigMap or Pod. The error requeues
+	// with backoff; the event says why (validateRenderableSpec).
+	if err := r.validateRenderableSpec(&member); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	// 1. The Service first: it is what makes the member reachable at the
@@ -283,6 +286,16 @@ func (r *MemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if err := r.ensureBootstrapConfigMap(ctx, &member, clientNodePort, peerNodePort); err != nil {
 		log.Error(err, "Failed to ensure member bootstrap ConfigMap")
 		return ctrl.Result{}, err
+	}
+
+	// A pod under the member's name that this Member does not CONTROL (#15)
+	// is never credited, adopted, replaced or deleted: its status is not this
+	// member's, its existence does not clear the retained claims' markers,
+	// and nothing is recreated over it. The member reports the unknown
+	// ownership and waits — a previous incarnation's pod goes with its
+	// owner (garbage collection), anything else needs a human.
+	if podExists && !podControlledBy(&pod, &member) {
+		return r.reportUnownedPod(ctx, &member, &pod, clientNodePort, peerNodePort)
 	}
 
 	// 4. The member pod. A hostPath member is pinned to its adopted node (the
@@ -358,6 +371,120 @@ func (r *MemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 
 	return r.updateStatus(ctx, &member, &pod, clientNodePort, peerNodePort, staleReason, appliedConfigHash)
+}
+
+// validateRenderableSpec is Reconcile's fail-closed guard on the spec
+// fields the renderer shapes the pod from (#15), checked in this order:
+//
+//   - An effective configuration the renderer cannot launch. The CRD schema
+//     and the admission webhook reject it first, but a Member that slipped
+//     past them — a webhook outage, an older CRD — must never have a pod
+//     shaped by a config the renderer does not support.
+//   - Verified architectures the renderer cannot project, on the same
+//     terms: a Member that slipped past the schema and the webhook must
+//     never have a pod shaped by a restriction the renderer does not
+//     support.
+//
+// The first violation is recorded as a Warning event and returned; nil
+// means the spec is renderable.
+func (r *MemberReconciler) validateRenderableSpec(member *memberv1alpha1.Member) error {
+	if cfg := member.Spec.EffectiveConfig; cfg != nil {
+		if errs := effectiveconfig.Validate(cfg); len(errs) > 0 {
+			err := fmt.Errorf("invalid spec.effectiveConfig: %s", errs.ToAggregate())
+			r.record(member, "Warning", "EffectiveConfigInvalid", err.Error())
+			return err
+		}
+	}
+	if errs := memberv1alpha1.ValidateVerifiedArchitectures(member.Spec.VerifiedArchitectures); len(errs) > 0 {
+		err := fmt.Errorf("invalid spec.verifiedArchitectures: %s", errs.ToAggregate())
+		r.record(member, "Warning", "VerifiedArchitecturesInvalid", err.Error())
+		return err
+	}
+	return nil
+}
+
+// reasonPodOwnershipUnknown is the PodRunning reason (and the Warning
+// event) of a Member whose pod name is held by a pod it does not control
+// (#15).
+const reasonPodOwnershipUnknown = "PodOwnershipUnknown"
+
+// memberKind is the kind a member pod's controller reference names.
+const memberKind = "Member"
+
+// podControlledBy reports whether the pod's CONTROLLER ownerReference names
+// exactly this Member (#15): the Member API group, the Member kind, its
+// name and its UID, with controller=true — the reference
+// SetControllerReference stamps on every pod this reconciler creates (the
+// only pod-creating path, Reconcile's step 4). A pod without a controller,
+// or controlled by anything else — another incarnation of the same name,
+// another controller — is not this member's pod. The version half of the
+// API version is not compared: a served-version change of the Member API
+// does not change who owns the pod.
+func podControlledBy(pod *corev1.Pod, m *memberv1alpha1.Member) bool {
+	ref := metav1.GetControllerOf(pod)
+	if ref == nil || m.UID == "" {
+		return false
+	}
+	gv, err := schema.ParseGroupVersion(ref.APIVersion)
+	if err != nil {
+		return false
+	}
+	return gv.Group == memberv1alpha1.GroupVersion.Group && ref.Kind == memberKind &&
+		ref.Name == m.Name && ref.UID == m.UID
+}
+
+// describeController names a pod's controller for the ownership report.
+func describeController(pod *corev1.Pod) string {
+	ref := metav1.GetControllerOf(pod)
+	if ref == nil {
+		return "no controller"
+	}
+	return fmt.Sprintf("controller %s %s/%s (UID %s)", ref.APIVersion, ref.Kind, ref.Name, ref.UID)
+}
+
+// reportUnownedPod is the fail-safe answer to a same-name pod this Member
+// does not control (#15): nothing is created, adopted, deleted or
+// credited. The status keeps the ports and the last observed node — as
+// while a pod is absent — but carries none of the pod's observations (no
+// image, pod UID, pod IP, etcd version or applied configuration), and
+// PodRunning reads False/PodOwnershipUnknown naming the pod's actual
+// controller. The Warning event fires on the transition into the state.
+// The pass requeues: a pod this Member does not own never triggers its
+// reconcile on its own.
+func (r *MemberReconciler) reportUnownedPod(ctx context.Context, member *memberv1alpha1.Member,
+	pod *corev1.Pod, clientNodePort, peerNodePort int32) (ctrl.Result, error) {
+
+	msg := fmt.Sprintf(
+		"Pod %s/%s is not controlled by this Member (UID %s): it carries %s; it is not credited, adopted, replaced or deleted, and no pod is created until the name is free",
+		pod.Namespace, pod.Name, member.UID, describeController(pod))
+	if c := meta.FindStatusCondition(member.Status.Conditions, conditionPodRunning); c == nil ||
+		c.Reason != reasonPodOwnershipUnknown {
+		r.record(member, "Warning", reasonPodOwnershipUnknown, msg)
+	}
+	logf.FromContext(ctx).Info("Member pod name is held by a pod this Member does not control",
+		"pod", pod.Name, "owner", describeController(pod))
+	status := memberv1alpha1.MemberStatus{
+		ObservedGeneration: member.Generation,
+		ClientNodePort:     clientNodePort,
+		PeerNodePort:       peerNodePort,
+		NodeName:           member.Status.NodeName,
+		NodeIP:             member.Status.NodeIP,
+	}
+	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+		Type:               conditionPodRunning,
+		Status:             metav1.ConditionFalse,
+		Reason:             reasonPodOwnershipUnknown,
+		Message:            msg,
+		ObservedGeneration: member.Generation,
+	})
+	if !statusEqual(member.Status, status) {
+		member.Status = status
+		if err := r.persistStatus(ctx, member); err != nil {
+			logf.FromContext(ctx).Error(err, "Failed to update Member status")
+			return ctrl.Result{}, err
+		}
+	}
+	return ctrl.Result{RequeueAfter: cleanupPoll}, nil
 }
 
 // reconcilePaused records the paused state on a Member carrying the pause
@@ -647,6 +774,13 @@ func serviceNodePorts(svc *corev1.Service) (clientPort, peerPort int32) {
 // before adoption is already on the node being adopted. Hashing them would
 // report drift on every member at its first adoption and at every
 // re-advertise, for nothing — the node cannot change under a running pod.
+// The required term of node affinity is the one exception: it never comes
+// from adoption, only from spec.verifiedArchitectures (#15), which is
+// immutable for the member's life — so a pod that lacks it (one created by
+// an older operator before the field was rendered) reports drift and is
+// rolled by control rather than running on unrestricted. A legacy member
+// has no required term, and its node affinity nils out here exactly as
+// before, so its hash — and the pinned legacy digests — do not move.
 func driftSpec(pod *corev1.Pod) *corev1.PodSpec {
 	spec := pod.Spec.DeepCopy()
 	spec.InitContainers = nil
@@ -655,7 +789,12 @@ func driftSpec(pod *corev1.Pod) *corev1.PodSpec {
 		spec.NodeSelector = nil
 	}
 	if spec.Affinity != nil {
-		spec.Affinity.NodeAffinity = nil
+		if na := spec.Affinity.NodeAffinity; na != nil {
+			na.PreferredDuringSchedulingIgnoredDuringExecution = nil
+			if na.RequiredDuringSchedulingIgnoredDuringExecution == nil {
+				spec.Affinity.NodeAffinity = nil
+			}
+		}
 	}
 	return spec
 }
@@ -1438,6 +1577,42 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32, r
 			nodeSelector[hostnameLabel] = m.Spec.Advertisement.NodeName
 		}
 	}
+	// The platform restriction of the verified architectures (#15): the
+	// control operator stamps spec.verifiedArchitectures with the linux
+	// GOARCH values its image+arguments probe verified, and the member
+	// pod — the one workload this operator renders for a first start, a
+	// restart, a snapshot restore and a replacement alike — may only land
+	// on a node of one of them. The narrowest native representation is
+	// used: a single architecture lands as kubernetes.io/os=linux and
+	// kubernetes.io/arch entries of the nodeSelector, ANDed with the zone
+	// and the hostname pin above; a set of architectures needs a
+	// match-any In expression, which only node affinity can say, so it
+	// lands as a required affinity with exactly one term — the only
+	// OR-ed term in the render, so every term a node can match on still
+	// enforces the restriction. The os entry is part of the enforcement:
+	// a windows node reports the same GOARCH label. A member without the
+	// field — the legacy render — gets none of this: nothing is
+	// defaulted into it.
+	if archs := m.Spec.VerifiedArchitectures; len(archs) > 0 {
+		nodeSelector[osLabel] = "linux"
+		if len(archs) == 1 {
+			nodeSelector[archLabel] = archs[0]
+		} else {
+			archSelector := &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+				MatchExpressions: []corev1.NodeSelectorRequirement{{
+					Key: archLabel, Operator: corev1.NodeSelectorOpIn,
+					Values: slices.Sorted(slices.Values(archs)),
+				}},
+			}}}
+			if nodeAffinity == nil {
+				nodeAffinity = &corev1.NodeAffinity{
+					RequiredDuringSchedulingIgnoredDuringExecution: archSelector,
+				}
+			} else {
+				nodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution = archSelector
+			}
+		}
+	}
 	if len(nodeSelector) == 0 {
 		nodeSelector = nil
 	}
@@ -1517,6 +1692,12 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32, r
 	}
 	if replacedFrom != "" {
 		annotations[memberv1alpha1.AnnotationReplacedFrom] = replacedFrom
+	}
+	// A rollback successor's second retained-data owner (#15): the UID the
+	// failed successor replaced, whose marker the retained data still
+	// carries when the failed successor's pod never ran.
+	if of := m.Annotations[annRetainedDataOf]; of != "" {
+		annotations[annRetainedDataOf] = of
 	}
 
 	volumes := []corev1.Volume{
@@ -1603,8 +1784,11 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32, r
 			AutomountServiceAccountToken: automountToken,
 			// The etcd-version stamp is the FIRST init container (#44), the
 			// data wipe the second (#4) — founders and joiners alike.
-			InitContainers: []corev1.Container{etcdVersionInit(m.Spec.Image), dataWipeInitContainer(m.Spec.Image)},
-			Volumes:        volumes,
+			InitContainers: []corev1.Container{
+				etcdVersionInit(m.Spec.Image),
+				dataWipeInitContainer(m.Spec.Image, m.Annotations[annRetainedDataOf] != ""),
+			},
+			Volumes: volumes,
 			Containers: []corev1.Container{{
 				Name:         etcdContainer,
 				Image:        m.Spec.Image,
@@ -1706,10 +1890,12 @@ func etcdVersionInit(image string) corev1.Container {
 // the data dir when the data is this member's — a later pod (data-wiped
 // "true"), a re-run of the first pod's init container after a node reboot
 // (the marker names this Member), the retained data of the Member this one
-// replaced (the marker names the replaced-from UID), or a replaced member
-// whose predecessor predates the marker (no marker, but an etcd member
-// directory and a replaced-from UID) — and wipes everything else. Either
-// way it leaves this Member's UID as the marker.
+// replaced (the marker names the replaced-from UID), the retained data a
+// rollback successor's failed predecessor never ran on (the marker names
+// the retained-data-of UID, #15), or a replaced member whose predecessor
+// predates the marker (no marker, but an etcd member directory and a
+// replaced-from UID) — and wipes everything else. Either way it leaves
+// this Member's UID as the marker.
 const dataWipeScript = `marker="${MEMBER_DATA_DIR}/` + wipeMarker + `"
 cur="$(cat "${marker}" 2>/dev/null || true)"
 keep=0
@@ -1718,6 +1904,8 @@ if [ "${MEMBER_DATA_WIPED}" = "true" ]; then
 elif [ -n "${cur}" ] && [ "${cur}" = "${MEMBER_UID}" ]; then
   keep=1
 elif [ -n "${MEMBER_REPLACED_FROM}" ] && [ "${cur}" = "${MEMBER_REPLACED_FROM}" ]; then
+  keep=1
+elif [ -n "${MEMBER_RETAINED_DATA_OF}" ] && [ "${cur}" = "${MEMBER_RETAINED_DATA_OF}" ]; then
   keep=1
 elif [ -n "${MEMBER_REPLACED_FROM}" ] && [ ! -f "${marker}" ] && [ -d "${MEMBER_DATA_DIR}/member" ]; then
   keep=1
@@ -1756,17 +1944,25 @@ printf '%s' "${MEMBER_UID}" > "${marker}"`
 // break the retention contract. A replaced member whose data predates the
 // marker (no marker, etcd's member directory present) is kept as well. Every
 // run, wipe or keep, leaves the marker. See dataWipeScript.
-func dataWipeInitContainer(image string) corev1.Container {
+//
+// retainedDataOf adds MEMBER_RETAINED_DATA_OF only for a Member that carries
+// annRetainedDataOf (an in-place rollback's successor, #15); every other
+// Member's init container is the same as before that annotation existed.
+func dataWipeInitContainer(image string, retainedDataOf bool) corev1.Container {
+	env := []corev1.EnvVar{
+		{Name: "MEMBER_DATA_DIR", Value: memberData},
+		annotationEnv("MEMBER_DATA_WIPED", dataWipedAnnotation),
+		annotationEnv("MEMBER_UID", memberUIDAnnotation),
+		annotationEnv("MEMBER_REPLACED_FROM", memberv1alpha1.AnnotationReplacedFrom),
+	}
+	if retainedDataOf {
+		env = append(env, annotationEnv("MEMBER_RETAINED_DATA_OF", annRetainedDataOf))
+	}
 	return corev1.Container{
-		Name:    dataWipeContainer,
-		Image:   image,
-		Command: []string{etcdbinary.ShBin, "-ec", dataWipeScript},
-		Env: []corev1.EnvVar{
-			{Name: "MEMBER_DATA_DIR", Value: memberData},
-			annotationEnv("MEMBER_DATA_WIPED", dataWipedAnnotation),
-			annotationEnv("MEMBER_UID", memberUIDAnnotation),
-			annotationEnv("MEMBER_REPLACED_FROM", memberv1alpha1.AnnotationReplacedFrom),
-		},
+		Name:         dataWipeContainer,
+		Image:        image,
+		Command:      []string{etcdbinary.ShBin, "-ec", dataWipeScript},
+		Env:          env,
 		VolumeMounts: []corev1.VolumeMount{{Name: dataClaimName, MountPath: memberData}},
 		Resources: corev1.ResourceRequirements{
 			Requests: corev1.ResourceList{

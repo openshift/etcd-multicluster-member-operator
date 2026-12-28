@@ -169,6 +169,11 @@ func (in *MemberRestore) DeepCopy() *MemberRestore {
 func (in *MemberSpec) DeepCopyInto(out *MemberSpec) {
 	*out = *in
 	out.Owner = in.Owner
+	if in.VerifiedArchitectures != nil {
+		in, out := &in.VerifiedArchitectures, &out.VerifiedArchitectures
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
 	out.Advertisement = in.Advertisement
 	if in.InitialCluster != nil {
 		in, out := &in.InitialCluster, &out.InitialCluster

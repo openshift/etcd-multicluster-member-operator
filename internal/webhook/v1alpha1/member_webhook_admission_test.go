@@ -183,6 +183,50 @@ var _ = Describe("Member admission webhook", func() {
 		Expect(err.Error()).To(ContainSubstring(msgImmutable))
 	})
 
+	It("admits a Member created with verifiedArchitectures, and its re-publish", func() {
+		m := admissionMember("cluster1-archs")
+		m.Spec.VerifiedArchitectures = []string{memberv1alpha1.ArchAMD64, memberv1alpha1.ArchARM64}
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		Expect(k8sClient.Update(ctx, m)).To(Succeed(), "an unchanged re-publish of the set is admitted")
+	})
+
+	It("rejects an unsupported verifiedArchitecture at create", func() {
+		// The CRD's CEL allowlist rejects the value before the webhook runs.
+		m := admissionMember("cluster1-archbad")
+		m.Spec.VerifiedArchitectures = []string{"riscv64"}
+		err := k8sClient.Create(ctx, m)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("spec.verifiedArchitectures"))
+		Expect(err.Error()).To(ContainSubstring("supported linux GOARCH"))
+	})
+
+	It("rejects a duplicate verifiedArchitecture at create", func() {
+		// The list is a set: the CRD's structural validation rejects the
+		// duplicate, and the webhook would reject it too if the schema
+		// ever let it through.
+		m := admissionMember("cluster1-archdup")
+		m.Spec.VerifiedArchitectures = []string{memberv1alpha1.ArchAMD64, memberv1alpha1.ArchAMD64}
+		err := k8sClient.Create(ctx, m)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("spec.verifiedArchitectures"))
+	})
+
+	It("rejects mutating verifiedArchitectures after create", func() {
+		m := admissionMember("cluster1-archmut")
+		m.Spec.VerifiedArchitectures = []string{memberv1alpha1.ArchAMD64}
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		m.Spec.VerifiedArchitectures = []string{memberv1alpha1.ArchARM64}
+		err := k8sClient.Update(ctx, m)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("spec.verifiedArchitectures"))
+		Expect(err.Error()).To(ContainSubstring(msgImmutable))
+		m.Spec.VerifiedArchitectures = nil
+		err = k8sClient.Update(ctx, m)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("spec.verifiedArchitectures"))
+		Expect(err.Error()).To(ContainSubstring(msgImmutable))
+	})
+
 	It("rejects a partially populated owner", func() {
 		// The CRD schema requires all four owner fields, so a partial
 		// owner never survives structural validation.

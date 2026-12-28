@@ -194,16 +194,19 @@ var _ = Describe("member data wipe (#16, #4, #42, #56)", func() {
 
 	// run executes the wipe as a pod's first (laterPod false) or later
 	// (laterPod true) pod would, with the container's own shell flags.
-	run := func(laterPod bool, replacedFrom string) string {
-		init := dataWipeInitContainer("img")
+	// runLineage also hands over the retained-data-of UID a rollback
+	// successor carries (#15).
+	runLineage := func(laterPod bool, replacedFrom, retainedDataOf string) string {
+		init := dataWipeInitContainer("img", retainedDataOf != "")
 		Expect(init.Command[0]).To(Equal(etcdbinary.ShBin))
 		cmd := exec.Command("sh", init.Command[1], init.Command[2])
 		cmd.Env = append(os.Environ(), "MEMBER_DATA_DIR="+dir, fmt.Sprintf("MEMBER_DATA_WIPED=%t", laterPod),
-			"MEMBER_UID="+memberUID, "MEMBER_REPLACED_FROM="+replacedFrom)
+			"MEMBER_UID="+memberUID, "MEMBER_REPLACED_FROM="+replacedFrom, "MEMBER_RETAINED_DATA_OF="+retainedDataOf)
 		out, err := cmd.CombinedOutput()
 		Expect(err).NotTo(HaveOccurred(), string(out))
 		return string(out)
 	}
+	run := func(laterPod bool, replacedFrom string) string { return runLineage(laterPod, replacedFrom, "") }
 	seedMember := func() {
 		Expect(os.MkdirAll(filepath.Join(dir, "member", "snap"), 0o700)).To(Succeed())
 		Expect(os.WriteFile(filepath.Join(dir, "member", "snap", "db"), []byte("x"), 0o600)).To(Succeed())
@@ -220,11 +223,12 @@ var _ = Describe("member data wipe (#16, #4, #42, #56)", func() {
 	BeforeEach(func() { dir = GinkgoT().TempDir() })
 
 	type row struct {
-		marker       string // "" leaves no marker file
-		seed         bool   // an etcd member directory is present
-		laterPod     bool   // the data-wiped annotation is "true"
-		replacedFrom string
-		keep         bool
+		marker         string // "" leaves no marker file
+		seed           bool   // an etcd member directory is present
+		laterPod       bool   // the data-wiped annotation is "true"
+		replacedFrom   string
+		retainedDataOf string // a rollback successor's second owner (#15)
+		keep           bool
 	}
 	DescribeTable("keeps only data that is this member's, and always marks it",
 		func(r row) {
@@ -234,7 +238,7 @@ var _ = Describe("member data wipe (#16, #4, #42, #56)", func() {
 			if r.marker != "" {
 				mark(r.marker)
 			}
-			out := run(r.laterPod, r.replacedFrom)
+			out := runLineage(r.laterPod, r.replacedFrom, r.retainedDataOf)
 			if r.keep {
 				Expect(out).To(ContainSubstring("keeping"))
 				if r.seed {
@@ -267,6 +271,15 @@ var _ = Describe("member data wipe (#16, #4, #42, #56)", func() {
 			row{marker: "uid-someone-else", seed: true, replacedFrom: fixturePredecessorUID}),
 		Entry("8: an empty dir with a replaced-from UID is marked",
 			row{replacedFrom: fixturePredecessorUID}),
+		Entry("9: a rollback successor keeps the data its never-scheduled predecessor never re-marked (#15)",
+			row{marker: fixturePredecessorUID, seed: true, replacedFrom: fixtureFailedSuccessorUID,
+				retainedDataOf: fixturePredecessorUID, keep: true}),
+		Entry("10: a rollback successor keeps the data its failed predecessor did re-mark (#15)",
+			row{marker: fixtureFailedSuccessorUID, seed: true, replacedFrom: fixtureFailedSuccessorUID,
+				retainedDataOf: fixturePredecessorUID, keep: true}),
+		Entry("11: a retained-data-of UID that does not name the data wipes it (#15)",
+			row{marker: "uid-someone-else", seed: true, replacedFrom: fixtureFailedSuccessorUID,
+				retainedDataOf: fixturePredecessorUID}),
 	)
 
 	It("wipes unmarked stale files that are not an etcd member dir even with a replaced-from UID", func() {
@@ -284,17 +297,23 @@ var _ = Describe("member data wipe (#16, #4, #42, #56)", func() {
 	})
 
 	It("hands the UID, the wipe decision and the replaced-from UID over through the downward API", func() {
-		init := dataWipeInitContainer("img")
-		fieldPaths := map[string]string{}
-		for _, e := range init.Env {
-			if e.ValueFrom != nil {
-				fieldPaths[e.Name] = e.ValueFrom.FieldRef.FieldPath
+		fieldPathsOf := func(c corev1.Container) map[string]string {
+			fieldPaths := map[string]string{}
+			for _, e := range c.Env {
+				if e.ValueFrom != nil {
+					fieldPaths[e.Name] = e.ValueFrom.FieldRef.FieldPath
+				}
 			}
+			return fieldPaths
 		}
+		fieldPaths := fieldPathsOf(dataWipeInitContainer("img", false))
 		Expect(fieldPaths).To(HaveKeyWithValue("MEMBER_UID", ContainSubstring(memberUIDAnnotation)))
 		Expect(fieldPaths).To(HaveKeyWithValue("MEMBER_DATA_WIPED", ContainSubstring(dataWipedAnnotation)))
 		Expect(fieldPaths).To(HaveKeyWithValue("MEMBER_REPLACED_FROM",
 			ContainSubstring(memberv1alpha1.AnnotationReplacedFrom)))
+		Expect(fieldPaths).NotTo(HaveKey("MEMBER_RETAINED_DATA_OF"), "a non-rollback Member's init container is unchanged (#15)")
+		Expect(fieldPathsOf(dataWipeInitContainer("img", true))).To(
+			HaveKeyWithValue("MEMBER_RETAINED_DATA_OF", ContainSubstring(annRetainedDataOf)))
 		pod := memberPod(fixtureMember(stateExisting), false, fixtureClientNodePort, "")
 		Expect(pod.Annotations[memberUIDAnnotation]).To(Equal("uid-cluster1-dp2"))
 	})
@@ -307,6 +326,35 @@ var _ = Describe("member data wipe (#16, #4, #42, #56)", func() {
 
 		plain := memberPod(fixtureMember(stateExisting), false, fixtureClientNodePort, "")
 		Expect(plain.Annotations).NotTo(HaveKey(memberv1alpha1.AnnotationReplacedFrom), "a member that replaced nothing carries no replaced-from UID")
+	})
+
+	It("stamps a rollback successor's retained-data-of UID on the pod, and changes no drift hash (#15)", func() {
+		m := fixtureMember(stateExisting)
+		m.Annotations = map[string]string{
+			memberv1alpha1.AnnotationReplacedFrom: fixtureFailedSuccessorUID,
+			annRetainedDataOf:                     fixturePredecessorUID,
+		}
+		pod := memberPod(m, false, fixtureClientNodePort, "")
+		Expect(pod.Annotations).To(HaveKeyWithValue(annRetainedDataOf, fixturePredecessorUID))
+		Expect(pod.Annotations).To(HaveKeyWithValue(memberv1alpha1.AnnotationReplacedFrom, fixtureFailedSuccessorUID))
+
+		plain := memberPod(fixtureMember(stateExisting), false, fixtureClientNodePort, "")
+		Expect(plain.Annotations).NotTo(HaveKey(annRetainedDataOf), "only a rollback successor carries it")
+		wipeEnv := func(p *corev1.Pod) []string {
+			var names []string
+			for _, c := range p.Spec.InitContainers {
+				if c.Name == dataWipeContainer {
+					for _, e := range c.Env {
+						names = append(names, e.Name)
+					}
+				}
+			}
+			return names
+		}
+		Expect(wipeEnv(pod)).To(ContainElement("MEMBER_RETAINED_DATA_OF"), "the wipe reads it")
+		Expect(wipeEnv(plain)).NotTo(ContainElement("MEMBER_RETAINED_DATA_OF"), "every other render is unchanged")
+		Expect(podTemplateHash(pod)).To(Equal(podTemplateHash(plain)),
+			"annotations and init containers are outside the drift hash: no standing pod restarts")
 	})
 
 	It("falls back to the retained claim's UID when the Member carries no replaced-from (#56)", func() {

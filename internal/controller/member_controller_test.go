@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	corev1 "k8s.io/api/core/v1"
@@ -327,6 +328,9 @@ var _ = Describe("Member template drift reporting (#48)", func() {
 		pod.Spec.InitContainers = append(pod.Spec.InitContainers,
 			corev1.Container{Name: "some-future-orchestration", Image: "img"})
 		pod.Annotations[podHashAnnotation] = podTemplateHash(pod)
+		// The reconciler's own create path always stamps the Member as the
+		// pod's controller (#15): only a pod it controls is credited.
+		Expect(controllerutil.SetControllerReference(getMember(m), pod, k8sClient.Scheme())).To(Succeed())
 		Expect(k8sClient.Create(ctx, pod)).To(Succeed())
 
 		reconcileOnce(m)
