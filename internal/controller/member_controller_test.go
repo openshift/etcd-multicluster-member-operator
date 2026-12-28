@@ -288,7 +288,7 @@ var _ = Describe("Member template drift reporting (#48)", func() {
 
 		By("rolling the image: the rendered template changes under a live pod")
 		live := getMember(m)
-		live.Spec.Image = "kind-registry:5000/etcd-payload@sha256:30e9ecc408135b3ed3d40dc026af7c8bba1392d84b07a2e7f7dbf3491012a95c"
+		live.Spec.Image = fixtureDriftImage
 		Expect(k8sClient.Update(ctx, live)).To(Succeed())
 		reconcileOnce(m)
 

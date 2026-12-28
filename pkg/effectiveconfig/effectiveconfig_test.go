@@ -30,6 +30,16 @@ import (
 // msgUnsupported is the fragment a field.NotSupported rejection carries.
 const msgUnsupported = "Unsupported value"
 
+// baselineIdentityGolden is the pinned identity of the production
+// baseline (TestIdentity). Fill it from a test run; never edit it to
+// make a changed encoding pass — a change here is a coordinated contract
+// change between both operators.
+const baselineIdentityGolden = "5629fd6a0ff77e27"
+
+// sitePriorityClass is the user-chosen priority class name the fixtures
+// use when they exercise a non-default class.
+const sitePriorityClass = "site-etcd"
+
 // baseline is the resolved production baseline (#15): what every unset
 // field of an effective configuration resolves to, and therefore what an
 // entirely empty config means.
@@ -72,7 +82,7 @@ func TestResolvePassthrough(t *testing.T) {
 		MemoryRequestBytes:      1073741824,
 		CPULimitMillis:          1000,
 		MemoryLimitBytes:        2147483648,
-		PriorityClassName:       "site-etcd",
+		PriorityClassName:       sitePriorityClass,
 		LogLevel:                LogLevelDebug,
 		MetricsLevel:            MetricsLevelBasic,
 		TLSMinVersion:           TLSMinVersion13,
@@ -88,7 +98,7 @@ func TestResolvePassthrough(t *testing.T) {
 	want.MemoryRequestBytes = 1073741824
 	want.CPULimitMillis = 1000
 	want.MemoryLimitBytes = 2147483648
-	want.PriorityClassName = "site-etcd"
+	want.PriorityClassName = sitePriorityClass
 	want.LogLevel = LogLevelDebug
 	want.MetricsLevel = MetricsLevelBasic
 	want.TLSMinVersion = TLSMinVersion13
@@ -170,6 +180,71 @@ func equalStrings(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+// TestIdentity pins the canonical applied-configuration identity (#15):
+// deterministic across calls, equal for inputs that resolve equal (nil
+// and empty both mean the baseline), different for every field that
+// changes the rendered workload, and order-sensitive where order is
+// semantic (the cipher list). The baseline identity is pinned to a
+// literal: the member operator reports this fingerprint in Member status
+// and the control operator — vendoring this package — computes the same
+// one, so an accidental change of the encoding is a contract break the
+// test catches, not a silent mismatch.
+func TestIdentity(t *testing.T) {
+	base := baseline.Identity()
+	if base != baseline.Identity() {
+		t.Error("the identity is not deterministic across calls")
+	}
+	if got := Resolve(nil).Identity(); got != base {
+		t.Errorf("nil config identity %s differs from the baseline %s; nil must resolve to the baseline", got, base)
+	}
+	if got := Resolve(&memberv1alpha1.MemberEffectiveConfig{}).Identity(); got != base {
+		t.Errorf("empty config identity %s differs from the baseline %s", got, base)
+	}
+	if len(base) != 16 {
+		t.Errorf("baseline identity is %d characters, want the 16 of the fingerprint convention", len(base))
+	}
+	// The pinned literal: change it ONLY together with a deliberate,
+	// coordinated change of the canonical encoding.
+	if base != baselineIdentityGolden {
+		t.Errorf("baseline identity is %s, want the pinned %s", base, baselineIdentityGolden)
+	}
+	// Every field that shapes the workload moves the identity.
+	with := func(mod func(*Resolved)) Resolved {
+		r := baseline
+		mod(&r)
+		return r
+	}
+	tuned := map[string]Resolved{
+		"quota":        with(func(r *Resolved) { r.BackendQuotaBytes = 4294967296 }),
+		"snapshot":     with(func(r *Resolved) { r.SnapshotCount = 5000 }),
+		"timing":       with(func(r *Resolved) { r.HeartbeatIntervalMillis = 200; r.ElectionTimeoutMillis = 4000 }),
+		"requests":     with(func(r *Resolved) { r.CPURequestMillis = 500; r.MemoryRequestBytes = 1073741824 }),
+		"limits":       with(func(r *Resolved) { r.CPULimitMillis = 1000 }),
+		"priority":     with(func(r *Resolved) { r.PriorityClassName = sitePriorityClass }),
+		"log":          with(func(r *Resolved) { r.LogLevel = LogLevelDebug }),
+		"metrics":      with(func(r *Resolved) { r.MetricsLevel = MetricsLevelBasic }),
+		"tls":          with(func(r *Resolved) { r.TLSMinVersion = TLSMinVersion13 }),
+		"ciphers":      with(func(r *Resolved) { r.TLSCipherSuites = SupportedTLSCipherSuites[:1] }),
+		"cipher order": with(func(r *Resolved) { r.TLSCipherSuites = SupportedTLSCipherSuites[1:2] }),
+	}
+	seen := map[string]string{base: "baseline"}
+	for name, r := range tuned {
+		id := r.Identity()
+		if other, clash := seen[id]; clash {
+			t.Errorf("%s identity collides with %s; every distinct workload must fingerprint distinctly", name, other)
+		}
+		seen[id] = name
+	}
+	// The resolved form is what is fingerprinted, so an explicitly spelled
+	// out baseline collapses to the baseline identity.
+	explicit := baseline
+	explicit.BackendQuotaBytes = DefaultBackendQuotaBytes
+	explicit.PriorityClassName = DefaultMemberPriorityClassName
+	if explicit.Identity() != base {
+		t.Errorf("an explicitly-baseline config fingerprinted as %s, want the baseline %s", explicit.Identity(), base)
+	}
 }
 
 // TestValidate is the fail-closed gate the webhook and the member

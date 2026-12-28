@@ -44,10 +44,14 @@ internal/controller/                 Member reconciler, pod/PVC/Service builders
 internal/webhook/v1alpha1/           validating webhook + self-managed TLS (certs.go)
 internal/fips/  internal/version/    FIPS posture check; version parsing
 pkg/effectiveconfig/                 one resolution/validation/flag render of
-                                     spec.effectiveConfig (#15), shared with
-                                     control (vendored like api/v1alpha1)
+                                     spec.effectiveConfig (#15) plus its canonical
+                                     Identity fingerprint (status.appliedConfigHash),
+                                     shared with control (vendored like api/v1alpha1)
 pkg/etcdbinary/                      operand binary paths + `etcd --version` parsing
 config/{crd,rbac,webhook,manager,default,network-policy,prometheus}/  kustomize bases
+config/rbac/control_role.yaml        the remote CONTROL identity's plane access (#18);
+                                     GET-only PriorityClass/PVC pre-flights (#15),
+                                     mirrored by the superproject kind/manifests copy
 config/priorityclass/                member-plane PriorityClass (#15), landed
                                      under its API-contract name by the
                                      patch+replacement in config/default
@@ -94,6 +98,13 @@ Never remove `// +kubebuilder:scaffold:*` markers.
   `etcd-version` init container's termination message
   (`podEtcdVersion`), is cleared when the pod is absent, and is never derived
   from `spec.image` tags.
+- **Applied configuration is observed, never assumed (#15).**
+  `status.appliedConfigHash` (with `status.podUID`) is the canonical
+  `effectiveconfig.Identity` of the live pod's render, published only when the
+  pod matches the current template AND its etcd container/volumes match the
+  render structurally AND it is running and ready. It clears on drift, tamper
+  or recreation, a legacy Member reports none, and the control roll gate
+  requires it — never report it from `Member.spec` or relax the gate.
 - Re-fetch before update; reconciliation is idempotent; own children with
   `SetControllerReference`. Log style: capitalised, no trailing period,
   balanced key/value pairs.

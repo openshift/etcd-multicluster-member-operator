@@ -36,6 +36,10 @@ const (
 	// superproject's committed cache) the fixtures carry; the value is
 	// irrelevant to rendering assertions, its presence is not.
 	fixtureImage = "kind-registry:5000/etcd-payload@sha256:35ff01f47f14cc9f732b3da4d9be9d16281d9c5750a45c6f019a761a17bd06a4"
+	// fixtureDriftImage is another rung of the same cache: a DIFFERENT
+	// image the drift fixtures roll onto, distinct from fixtureImage so a
+	// hash mismatch is a real render change.
+	fixtureDriftImage = "kind-registry:5000/etcd-payload@sha256:30e9ecc408135b3ed3d40dc026af7c8bba1392d84b07a2e7f7dbf3491012a95c"
 	// fixtureQuorum is the quorum name the fixtures belong to.
 	fixtureQuorum = "cluster1"
 	// fixtureMemberName is the member name the fixtures carry.

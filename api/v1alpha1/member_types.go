@@ -624,6 +624,20 @@ type MemberStatus struct {
 	// +kubebuilder:validation:MaxLength=45
 	PodIP string `json:"podIP,omitempty"`
 
+	// podUID is the UID of the member pod the status was observed from
+	// (#15). Like podIP it belongs to exactly one pod and is NOT retained
+	// while the pod is gone: the control operator reads the live pod and
+	// requires its UID to match, so an observation — the applied
+	// configuration identity below, the measured version — can never be
+	// attributed to a pod that no longer exists, and a member whose pod
+	// was recreated reports empty until the new pod is observed. When
+	// omitted, no pod observation stands.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	PodUID string `json:"podUID,omitempty"`
+
 	// image is the image the member pod currently runs. It must not be
 	// empty and must be at most 512 characters.
 	//
@@ -646,6 +660,30 @@ type MemberStatus struct {
 	// +kubebuilder:validation:MinLength=5
 	// +kubebuilder:validation:MaxLength=32
 	EtcdVersion string `json:"etcdVersion,omitempty"`
+
+	// appliedConfigHash is the canonical identity of the effective
+	// workload configuration observed RUNNING on the member's pod (#15):
+	// the fingerprint of the resolved spec.effectiveConfig, reported only
+	// once the live pod exists, matches the currently rendered template
+	// (no PodTemplateStale condition) and is running and ready — never
+	// merely derived from spec. It is the proof the control operator's
+	// roll gate requires before advancing: an older member operator that
+	// renders no effective configuration reports nothing here, a pod
+	// rendered by an older template reports nothing here, and a drifted or
+	// deleted pod clears it. A member without spec.effectiveConfig (the
+	// legacy render) never reports one: there is no configuration to
+	// observe, and the value stays empty while the pod's other
+	// observations stand. It is 16 lowercase hex characters, the same
+	// fingerprint convention as the pod template hash, derived by
+	// pkg/effectiveconfig — the package the control operator vendors — so
+	// both operators compute the same identity from the same resolved
+	// values. When omitted, no applied configuration is proven.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=16
+	// +kubebuilder:validation:XValidation:rule=`self.matches('^[0-9a-f]{16}$')`,message="must be 16 lowercase hex characters"
+	AppliedConfigHash string `json:"appliedConfigHash,omitempty"`
 
 	// clientNodePort is the NodePort the plane's API server assigned to
 	// this member's client Service port. It is assigned once at Service

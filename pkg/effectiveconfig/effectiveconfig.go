@@ -25,6 +25,9 @@ limitations under the License.
 package effectiveconfig
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -141,38 +144,63 @@ var etcdTLSMinVersion = map[string]string{
 // Resolved is a MemberEffectiveConfig with every unset field resolved to
 // the production baseline (#15): the one resolution of a member's tuning,
 // shared by the member operator's renderer and the control operator's
-// projection.
+// projection. Its json tags are the canonical serialization Identity
+// fingerprints, so a renamed field changes the identity deliberately, not
+// by accident.
 type Resolved struct {
 	// BackendQuotaBytes is the resolved backend quota, in bytes.
-	BackendQuotaBytes int64
+	BackendQuotaBytes int64 `json:"backendQuotaBytes"`
 	// SnapshotCount is the resolved Raft snapshot interval, in entries.
-	SnapshotCount int32
+	SnapshotCount int32 `json:"snapshotCount"`
 	// HeartbeatIntervalMillis is the resolved Raft heartbeat, in ms.
-	HeartbeatIntervalMillis int32
+	HeartbeatIntervalMillis int32 `json:"heartbeatIntervalMillis"`
 	// ElectionTimeoutMillis is the resolved Raft election timeout, in ms.
-	ElectionTimeoutMillis int32
+	ElectionTimeoutMillis int32 `json:"electionTimeoutMillis"`
 	// CPURequestMillis is the resolved CPU request, in millicores.
-	CPURequestMillis int32
+	CPURequestMillis int32 `json:"cpuRequestMillis"`
 	// MemoryRequestBytes is the resolved memory request, in bytes.
-	MemoryRequestBytes int64
+	MemoryRequestBytes int64 `json:"memoryRequestBytes"`
 	// CPULimitMillis is the resolved CPU limit, in millicores, or 0 for no
 	// limit.
-	CPULimitMillis int32
+	CPULimitMillis int32 `json:"cpuLimitMillis"`
 	// MemoryLimitBytes is the resolved memory limit, in bytes, or 0 for no
 	// limit.
-	MemoryLimitBytes int64
+	MemoryLimitBytes int64 `json:"memoryLimitBytes"`
 	// PriorityClassName is the resolved pod priority class.
-	PriorityClassName string
+	PriorityClassName string `json:"priorityClassName"`
 	// LogLevel is the resolved log level (Normal or Debug).
-	LogLevel string
+	LogLevel string `json:"logLevel"`
 	// MetricsLevel is the resolved metrics exposure (Basic or Extensive).
-	MetricsLevel string
+	MetricsLevel string `json:"metricsLevel"`
 	// TLSMinVersion is the resolved TLS minimum (VersionTLS12 or
 	// VersionTLS13).
-	TLSMinVersion string
+	TLSMinVersion string `json:"tlsMinVersion"`
 	// TLSCipherSuites is the resolved TLS 1.2 suite list, in order, or
 	// empty for the Go runtime's defaults.
-	TLSCipherSuites []string
+	TLSCipherSuites []string `json:"tlsCipherSuites,omitempty"`
+}
+
+// Identity is the canonical fingerprint of the resolved configuration
+// (#15): 16 lowercase hex characters, the first 8 bytes of the SHA-256 of
+// the canonical JSON encoding — the same convention as the member pod's
+// template-hash annotation. Both operators derive it from the same
+// resolved values through this one function, so the member operator can
+// report the identity it OBSERVED running (only once the live pod matches
+// the current render, never straight from spec) and the control operator
+// can compute the identity of its target and require the two to match: a
+// member rendered by an older operator, or carrying any other tuning,
+// reports something else or nothing, and the gate fails closed. It is
+// stable across calls and processes; the test suite pins the baseline's
+// identity so an accidental change of the encoding is caught.
+func (r Resolved) Identity() string {
+	b, err := json.Marshal(r)
+	if err != nil {
+		// Marshal of Resolved cannot fail; a constant keeps a hypothetical
+		// failure from ever matching a real identity.
+		return "unhashable"
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:8])
 }
 
 // Resolve returns cfg with every unset field resolved to the production

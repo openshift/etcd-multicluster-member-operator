@@ -307,7 +307,8 @@ func (r *MemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		r.record(&member, "Normal", "PodCreated", fmt.Sprintf("Created member pod %s", podKey.Name))
 		log.Info("Created member Pod", "pod", podKey.Name, "image", member.Spec.Image,
 			"clientNodePort", clientNodePort, "peerNodePort", peerNodePort)
-		return r.updateStatus(ctx, &member, desired, clientNodePort, peerNodePort, "")
+		// Nothing is proven yet: the identity is earned from a LIVE pod below.
+		return r.updateStatus(ctx, &member, desired, clientNodePort, peerNodePort, "", "")
 	}
 
 	// A pass that crashed between the pod create and the clear above left
@@ -336,7 +337,27 @@ func (r *MemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			"image", member.Spec.Image)
 	}
 
-	return r.updateStatus(ctx, &member, &pod, clientNodePort, peerNodePort, staleReason)
+	// The observed applied-configuration identity (#15): EARNED from the
+	// live pod, never assumed from spec. Two proofs are required, so an
+	// operator upgrade and an in-place tamper fail independently: the
+	// pod's template-hash annotation matches the currently rendered
+	// template — a pod created by an older render generation carries a
+	// different hash — and the live etcd container and volumes themselves
+	// match the render by their process-shaping fields, so a pod whose
+	// spec was changed without its annotation still cannot fake the
+	// proof. The pod must also be running and ready: the readiness probe
+	// dialed the member, so etcd is serving with exactly these args,
+	// resources and priority. Anything else — a legacy member without a
+	// configuration, a pending, drifted or tampered pod — reports nothing,
+	// and the control operator's roll gate fails closed.
+	appliedConfigHash := ""
+	if cfg := member.Spec.EffectiveConfig; cfg != nil && staleReason == "" &&
+		renderedPodMatchesRender(&pod, desired) &&
+		pod.Status.Phase == corev1.PodRunning && podReady(&pod) {
+		appliedConfigHash = effectiveconfig.Resolve(cfg).Identity()
+	}
+
+	return r.updateStatus(ctx, &member, &pod, clientNodePort, peerNodePort, staleReason, appliedConfigHash)
 }
 
 // reconcilePaused records the paused state on a Member carrying the pause
@@ -674,7 +695,10 @@ func podTemplateDriftReason(live, desired *corev1.Pod) string {
 }
 
 // renderedContainer keeps the etcd container fields memberPod renders;
-// everything else on a live container is API-server defaulting.
+// everything else on a live container is API-server defaulting. The env
+// var sources keep only the fields the renderer sets — the API server
+// defaults a fieldRef's apiVersion to v1, and a defaulted live pod must
+// compare equal to the render (#15).
 func renderedContainer(c corev1.Container) corev1.Container {
 	out := corev1.Container{
 		Name:         c.Name,
@@ -684,6 +708,13 @@ func renderedContainer(c corev1.Container) corev1.Container {
 		Env:          c.Env,
 		VolumeMounts: c.VolumeMounts,
 		Resources:    c.Resources,
+	}
+	for i := range out.Env {
+		if src := out.Env[i].ValueFrom; src != nil && src.FieldRef != nil {
+			out.Env[i].ValueFrom = &corev1.EnvVarSource{
+				FieldRef: &corev1.ObjectFieldSelector{FieldPath: src.FieldRef.FieldPath},
+			}
+		}
 	}
 	if c.ReadinessProbe != nil {
 		// The thresholds are defaulted; the handler and the timings the
@@ -744,6 +775,55 @@ func renderedVolumesEqual(a, b []corev1.Volume) bool {
 	return true
 }
 
+// renderedCanonical renders a value to its canonical JSON encoding: the
+// comparison basis of the applied-configuration proof (#15). A
+// resource.Quantity that survived an API-server round-trip does not
+// DeepEqual a freshly constructed one — the same value keeps different
+// internal representations — while its canonical JSON is the value
+// itself ("300m"), so the encoding holds exactly when the values do
+// (TestRenderedComparisonSurvivesQuantityRoundTrip pins this). Marshal
+// of these types cannot fail; the constant keeps a hypothetical failure
+// from ever comparing equal.
+func renderedCanonical(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "unrenderable"
+	}
+	return string(b)
+}
+
+// renderedPodMatchesRender reports whether the live pod carries the
+// process-shaping fields of the freshly rendered template: the pod's
+// priority and, by their rendered fields compared in canonical JSON,
+// the etcd container (image, command, args, env, mounts, resources,
+// probe) and the volumes it mounts. It is the structural half of the
+// applied-configuration proof — the pod's stored template-hash
+// annotation says which render generation created it, and this says
+// what it runs now, so an in-place spec change cannot ride a matching
+// annotation.
+func renderedPodMatchesRender(live, desired *corev1.Pod) bool {
+	if live.Spec.PriorityClassName != desired.Spec.PriorityClassName {
+		return false
+	}
+	if len(live.Spec.Containers) != len(desired.Spec.Containers) ||
+		len(live.Spec.Volumes) != len(desired.Spec.Volumes) {
+		return false
+	}
+	for i := range live.Spec.Containers {
+		if renderedCanonical(renderedContainer(live.Spec.Containers[i])) !=
+			renderedCanonical(renderedContainer(desired.Spec.Containers[i])) {
+			return false
+		}
+	}
+	for i := range live.Spec.Volumes {
+		if renderedCanonical(renderedVolume(live.Spec.Volumes[i])) !=
+			renderedCanonical(renderedVolume(desired.Spec.Volumes[i])) {
+			return false
+		}
+	}
+	return true
+}
+
 // record emits an event unless no recorder is configured (unit tests).
 func (r *MemberReconciler) record(m *memberv1alpha1.Member, t, reason, msg string) {
 	if r.Recorder != nil {
@@ -795,12 +875,15 @@ func podEtcdVersion(pod *corev1.Pod) (version string, unreadable bool) {
 }
 
 // updateStatus stamps the observed state onto the Member: the pod's
-// address fields, the etcd version its init container measured, and the
-// PodRunning and PodTemplateStale conditions. staleReason is empty when
-// the live pod matches the rendered template; otherwise it names the
-// drifted area and the PodTemplateStale condition is set.
+// address fields, the etcd version its init container measured, the
+// observed applied-configuration identity (#15), and the PodRunning and
+// PodTemplateStale conditions. staleReason is empty when the live pod
+// matches the rendered template; otherwise it names the drifted area and
+// the PodTemplateStale condition is set. appliedConfigHash is the
+// identity Reconcile EARNED from the live pod (empty whenever nothing is
+// proven — see the Reconcile gate); updateStatus only publishes it.
 func (r *MemberReconciler) updateStatus(ctx context.Context, member *memberv1alpha1.Member,
-	pod *corev1.Pod, clientNodePort, peerNodePort int32, staleReason string) (ctrl.Result, error) {
+	pod *corev1.Pod, clientNodePort, peerNodePort int32, staleReason, appliedConfigHash string) (ctrl.Result, error) {
 
 	conditionStatus, reason, message := metav1.ConditionTrue, conditionPodRunning, "Member pod is running and ready"
 	switch {
@@ -850,6 +933,10 @@ func (r *MemberReconciler) updateStatus(ctx context.Context, member *memberv1alp
 		// ND12) must not keep certifying the address of a pod that no
 		// longer exists.
 		status.PodIP = pod.Status.PodIP
+		// The pod UID is NOT kept either (same lifecycle as the pod IP):
+		// it ties the observations below to one pod, and a recreated pod
+		// reports empty until it is observed (#15).
+		status.PodUID = string(pod.UID)
 		// The etcd version is NOT kept either (same lifecycle as the pod
 		// IP): the stamp certifies one pod's binary, and a pod that has
 		// not finished its etcd-version init container has not been
@@ -865,6 +952,15 @@ func (r *MemberReconciler) updateStatus(ctx context.Context, member *memberv1alp
 				"The etcd-version init container terminated successfully but its output did not parse")
 		}
 	}
+	// The observed applied-configuration identity (#15): published here,
+	// earned in Reconcile from the live pod. It is empty whenever nothing
+	// is proven: a legacy member without a configuration, a pod rendered
+	// by an older template or an older operator, a drifted, tampered,
+	// pending or deleted pod. The value is the canonical identity both
+	// operators derive through pkg/effectiveconfig, so the control
+	// operator's roll gate compares it against its own resolution of the
+	// target instead of trusting spec.
+	status.AppliedConfigHash = appliedConfigHash
 	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
 		Type:               conditionPodRunning,
 		Status:             conditionStatus,
@@ -930,7 +1026,8 @@ func statusEqual(a, b memberv1alpha1.MemberStatus) bool {
 	if a.PodName != b.PodName || a.Image != b.Image || a.ObservedGeneration != b.ObservedGeneration ||
 		a.ClientNodePort != b.ClientNodePort || a.PeerNodePort != b.PeerNodePort ||
 		a.NodeName != b.NodeName || a.NodeIP != b.NodeIP || a.PodIP != b.PodIP ||
-		a.EtcdVersion != b.EtcdVersion {
+		a.PodUID != b.PodUID || a.EtcdVersion != b.EtcdVersion ||
+		a.AppliedConfigHash != b.AppliedConfigHash {
 		return false
 	}
 	// ConditionPaused is compared so the transition into and out of the
