@@ -369,6 +369,34 @@ type MemberSpec struct {
 	//
 	// +optional
 	Restore MemberRestore `json:"restore,omitzero"`
+
+	// effectiveConfig is the member's effective workload configuration:
+	// the resolved tuning the control operator projects at member
+	// creation, rendered by the data-plane operator as canonical etcd
+	// flags, container resources and the pod's priority on every launch —
+	// first bootstrap, snapshot restore, restart and replacement alike.
+	// When set, it is immutable for the member's life: tuning changes roll
+	// out through member replacement, exactly like image changes. Every
+	// field it leaves unset resolves to the production baseline, so an
+	// entirely empty config is a valid way to opt a member into that
+	// baseline. When omitted, the member carries no effective
+	// configuration: nothing is defaulted into it and its render — pod
+	// template, hash, flags and resources — stays byte for byte what a
+	// Member created before this field existed renders.
+	//
+	// + ---
+	//
+	// #15: the baseline is the HyperShift production posture (8 GiB
+	// backend quota, a Raft snapshot every 10,000 entries, the 100/1000 ms
+	// Raft timing pair, 300m/600Mi requests with no limits, the
+	// etcd-multicluster-member non-preempting priority class, normal
+	// logging, extensive metrics, a TLS 1.2 minimum). The control operator
+	// resolves the baseline for fresh quorums and projects the result
+	// here; pre-existing quorums keep their legacy settings until the
+	// operator or user explicitly adopts them.
+	//
+	// +optional
+	EffectiveConfig *MemberEffectiveConfig `json:"effectiveConfig,omitempty"`
 }
 
 // MemberRestore is the creation-time snapshot restore configuration of a

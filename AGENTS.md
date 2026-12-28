@@ -43,8 +43,14 @@ internal/controller/                 Member reconciler, pod/PVC/Service builders
                                      data-wipe init, retained-claim handling
 internal/webhook/v1alpha1/           validating webhook + self-managed TLS (certs.go)
 internal/fips/  internal/version/    FIPS posture check; version parsing
+pkg/effectiveconfig/                 one resolution/validation/flag render of
+                                     spec.effectiveConfig (#15), shared with
+                                     control (vendored like api/v1alpha1)
 pkg/etcdbinary/                      operand binary paths + `etcd --version` parsing
 config/{crd,rbac,webhook,manager,default,network-policy,prometheus}/  kustomize bases
+config/priorityclass/                member-plane PriorityClass (#15), landed
+                                     under its API-contract name by the
+                                     patch+replacement in config/default
 config/aws/                          zero-IAM contract + access-entry template
 config/samples/                      example CRs (editable)
 ```
@@ -68,7 +74,11 @@ Never remove `// +kubebuilder:scaffold:*` markers.
   (`internal/webhook/v1alpha1/member_webhook.go`) self-manages its serving
   certificate (`certs.go`): no `cert-manager` on data planes. It rejects
   in-place change of `spec.image`, `spec.dataDir`, and other identity fields
-  (`validateImmutability`), and clearing `spec.advertisement`. `control-operator`
+  (`validateImmutability`), and clearing `spec.advertisement`.
+  `spec.effectiveConfig` (#15) is immutable the same way: tuning rolls out
+  through member replacement, and a Member without one renders byte-for-byte
+  as before (nothing is defaulted into a legacy Member).
+  `control-operator`
   owns re-advertise and delete+recreate; never "fix" a rejection by relaxing it.
 - **Zero IAM, minimal RBAC (ADR-0046, ADR-0050).** Member pods and this
   operator carry no cloud IAM annotations or credentials (`config/aws/README.md`).

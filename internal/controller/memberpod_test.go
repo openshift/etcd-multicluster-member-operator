@@ -305,6 +305,124 @@ var _ = Describe("memberPod rendering", func() {
 		})
 	})
 
+	Context("with spec.effectiveConfig (#15)", func() {
+		It("renders the legacy pod byte for byte without a config", func() {
+			// The non-regression contract: a Member without an effective
+			// configuration renders exactly what a Member created before
+			// the field existed rendered — no tuning flag, the legacy
+			// requests, no priority — so a member-operator upgrade drifts
+			// nothing and podTemplateHash cannot move.
+			pod := memberPod(fixtureMember("new"), true, fixtureClientNodePort, "")
+			args := pod.Spec.Containers[0].Args
+			for _, flag := range []string{
+				"--quota-backend-bytes", "--snapshot-count", "--heartbeat-interval",
+				"--election-timeout", "--log-level", "--metrics", "--tls-min-version", "--cipher-suites",
+			} {
+				Expect(args).NotTo(ContainElement(ContainSubstring(flag)),
+					"a legacy member carries no tuning flag")
+			}
+			Expect(pod.Spec.Containers[0].Resources.Requests.Cpu().String()).To(Equal("100m"))
+			Expect(pod.Spec.Containers[0].Resources.Requests.Memory().String()).To(Equal("256Mi"))
+			Expect(pod.Spec.Containers[0].Resources.Limits).To(BeNil())
+			Expect(pod.Spec.PriorityClassName).To(BeEmpty())
+		})
+
+		It("renders the production baseline for an empty config", func() {
+			m := fixtureMember("new")
+			m.Spec.EffectiveConfig = &memberv1alpha1.MemberEffectiveConfig{}
+			pod := memberPod(m, true, fixtureClientNodePort, "")
+			Expect(podArg(pod, "--quota-backend-bytes")).To(Equal("8589934592"))
+			Expect(podArg(pod, "--snapshot-count")).To(Equal("10000"))
+			Expect(podArg(pod, "--heartbeat-interval")).To(Equal("100"))
+			Expect(podArg(pod, "--election-timeout")).To(Equal("1000"))
+			Expect(podArg(pod, "--log-level")).To(Equal("info"))
+			Expect(podArg(pod, "--metrics")).To(Equal("extensive"))
+			Expect(podArg(pod, "--tls-min-version")).To(Equal("TLS1.2"))
+			Expect(podArg(pod, "--cipher-suites")).To(BeEmpty(),
+				"no suite list means the Go runtime's secure defaults")
+			Expect(pod.Spec.Containers[0].Resources.Requests.Cpu().String()).To(Equal("300m"))
+			Expect(pod.Spec.Containers[0].Resources.Requests.Memory().String()).To(Equal("600Mi"))
+			Expect(pod.Spec.Containers[0].Resources.Limits).To(BeNil(),
+				"no limits by default, the production baseline")
+			Expect(pod.Spec.PriorityClassName).To(Equal("etcd-multicluster-member"))
+		})
+
+		It("renders configured tuning, limits, priority and ciphers", func() {
+			m := fixtureMember("new")
+			m.Spec.EffectiveConfig = &memberv1alpha1.MemberEffectiveConfig{
+				BackendQuotaBytes:       4294967296,
+				SnapshotCount:           5000,
+				HeartbeatIntervalMillis: 250,
+				ElectionTimeoutMillis:   5000,
+				CPURequestMillis:        500,
+				MemoryRequestBytes:      1073741824,
+				CPULimitMillis:          1000,
+				MemoryLimitBytes:        2147483648,
+				PriorityClassName:       "site-etcd",
+				LogLevel:                "Debug",
+				MetricsLevel:            "Basic",
+				TLSMinVersion:           "VersionTLS12",
+				TLSCipherSuites: []string{
+					"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+					"TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+				},
+			}
+			pod := memberPod(m, true, fixtureClientNodePort, "")
+			Expect(podArg(pod, "--quota-backend-bytes")).To(Equal("4294967296"))
+			Expect(podArg(pod, "--snapshot-count")).To(Equal("5000"))
+			Expect(podArg(pod, "--heartbeat-interval")).To(Equal("250"))
+			Expect(podArg(pod, "--election-timeout")).To(Equal("5000"))
+			Expect(podArg(pod, "--log-level")).To(Equal("debug"))
+			Expect(podArg(pod, "--metrics")).To(Equal("basic"))
+			Expect(podArg(pod, "--cipher-suites")).
+				To(Equal("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"))
+			res := pod.Spec.Containers[0].Resources
+			Expect(res.Requests.Cpu().String()).To(Equal("500m"))
+			Expect(res.Requests.Memory().String()).To(Equal("1Gi"))
+			Expect(res.Limits.Cpu().String()).To(Equal("1"))
+			Expect(res.Limits.Memory().String()).To(Equal("2Gi"))
+			Expect(pod.Spec.PriorityClassName).To(Equal("site-etcd"))
+		})
+
+		It("renders TLS 1.3 with no suite list", func() {
+			m := fixtureMember("new")
+			m.Spec.EffectiveConfig = &memberv1alpha1.MemberEffectiveConfig{TLSMinVersion: "VersionTLS13"}
+			pod := memberPod(m, true, fixtureClientNodePort, "")
+			Expect(podArg(pod, "--tls-min-version")).To(Equal("TLS1.3"))
+			Expect(podArg(pod, "--cipher-suites")).To(BeEmpty(),
+				"every measured binary rejects a suite list under a TLS 1.3 minimum")
+		})
+
+		It("applies the config on a restoring member, ahead of etcd's start", func() {
+			// The restore path launches etcd through the same gate and the
+			// same container args (#6, #15): the tuning is in force from
+			// the first start on restored data.
+			m := fixtureRestoreMember()
+			m.Spec.EffectiveConfig = &memberv1alpha1.MemberEffectiveConfig{}
+			pod := memberPod(m, true, fixtureClientNodePort, "")
+			Expect(podArg(pod, "--quota-backend-bytes")).To(Equal("8589934592"))
+			Expect(pod.Spec.Containers[0].Resources.Requests.Cpu().String()).To(Equal("300m"))
+		})
+
+		It("drifts the pod template hash, so the config rolls out through replacement", func() {
+			plain := memberPod(fixtureMember("new"), true, fixtureClientNodePort, "")
+			configured := fixtureMember("new")
+			configured.Spec.EffectiveConfig = &memberv1alpha1.MemberEffectiveConfig{}
+			Expect(podTemplateHash(memberPod(configured, true, fixtureClientNodePort, ""))).
+				NotTo(Equal(podTemplateHash(plain)))
+		})
+
+		It("sets no securityContext with a config either, so restricted-v2 still admits", func() {
+			m := fixturePVCBackedMember("new")
+			m.Spec.EffectiveConfig = &memberv1alpha1.MemberEffectiveConfig{}
+			pod := memberPod(m, false, fixtureClientNodePort, "")
+			Expect(pod.Spec.SecurityContext).To(BeNil())
+			for _, c := range append(append([]corev1.Container{}, pod.Spec.InitContainers...), pod.Spec.Containers...) {
+				Expect(c.SecurityContext).To(BeNil())
+			}
+		})
+	})
+
 	Context("podTemplateHash excludes init containers (#48)", func() {
 		It("does not drift a pod whose only difference is an init container", func() {
 			// The #48 shape: an operator upgrade that changes (or adds)

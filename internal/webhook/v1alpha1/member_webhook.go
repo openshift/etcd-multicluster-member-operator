@@ -37,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	memberv1alpha1 "github.com/openshift/etcd-multicluster-member-operator/api/v1alpha1"
+	"github.com/openshift/etcd-multicluster-member-operator/pkg/effectiveconfig"
 )
 
 // memberGroupKind names Member in the Invalid errors admission returns.
@@ -65,10 +66,11 @@ func SetupMemberWebhookWithManager(mgr ctrl.Manager) error {
 // MemberCustomValidator validates Member resources on the data plane they
 // live on: the projection contract (namespace is the quorum, name is the
 // member, TLS secrets named, ports defaulted, a set owner complete and
-// naming the quorum, a set restore founding and naming its Secret), immutability of
-// everything that pins a member's identity and storage (memberName,
-// quorumName, image, dataDir, volumeClaimTemplates, zone, ports, TLS
-// secret names, owner, restore — changes
+// naming the quorum, a set restore founding and naming its Secret, an
+// effective workload configuration the renderer can launch), immutability
+// of everything that pins a member's identity, storage and tuning
+// (memberName, quorumName, image, dataDir, volumeClaimTemplates, zone,
+// ports, TLS secret names, owner, restore, effectiveConfig — changes
 // roll out through member replacement, ADR-0021/ADR-0032), and the
 // advertisement grammar of ADR-0036: it may be replaced as a whole, never
 // cleared, and always carries both an address and a nodeName. The bootstrap
@@ -216,6 +218,13 @@ func (v *MemberCustomValidator) validateProjection(ctx context.Context, obj *mem
 			errs = append(errs, field.Required(ownerPath.Child("uid"), "owner.uid is required when owner is set"))
 		}
 	}
+	// The effective workload configuration is validated on the same terms
+	// the CRD schema states it in CEL (#15): the CRD rejects the same input
+	// first; this keeps direct calls on the validator honest, like the
+	// owner and restore checks above.
+	if cfg := obj.Spec.EffectiveConfig; cfg != nil {
+		errs = append(errs, effectiveconfig.Validate(cfg)...)
+	}
 	if len(errs) == 0 {
 		return nil
 	}
@@ -259,6 +268,9 @@ func validateImmutability(oldObj, newObj *memberv1alpha1.Member) error {
 			"the owning EtcdCluster identity is fixed for the member's life"},
 		{field.NewPath("spec", "restore"), oldObj.Spec.Restore != newObj.Spec.Restore, newObj.Spec.Restore,
 			"the restore names the snapshot the member bootstrapped from"},
+		{field.NewPath("spec", "effectiveConfig"),
+			!equality.Semantic.DeepEqual(oldObj.Spec.EffectiveConfig, newObj.Spec.EffectiveConfig), newObj.Spec.EffectiveConfig,
+			"the effective workload configuration is resolved at member creation (#15)"},
 	}
 	var errs field.ErrorList
 	for _, f := range immutable {

@@ -1,0 +1,12 @@
+# The member-plane PriorityClass must land under its API-contract name,
+# etcd-multicluster-member (#15): a Member projects that name into
+# spec.effectiveConfig.priorityClassName and the pod's priority admission
+# resolves it against the class the member manifests install. Kustomize
+# applies patches BEFORE the namePrefix, so a rename cannot hold here;
+# instead this patch stamps the canonical name as an annotation, and the
+# replacement in kustomization.yaml — which runs AFTER the namePrefix —
+# copies it back onto metadata.name.
+- op: add
+  path: /metadata/annotations
+  value:
+    etcd-multicluster.managed.openshift.io/priority-class-name: etcd-multicluster-member

@@ -18,6 +18,10 @@ resources:
 - ../crd
 - ../rbac
 - ../manager
+# The member-plane PriorityClass (#15): installs under the API-contract name
+# etcd-multicluster-member; the patch below restores the name after the
+# namePrefix above, so what a Member projects is what this install creates.
+- ../priorityclass
 # [WEBHOOK] To enable webhook, uncomment all the sections with [WEBHOOK] prefix including the one in
 # crd/kustomization.yaml
 - ../webhook
@@ -39,6 +43,23 @@ patches:
 - path: manager_metrics_patch.yaml
   target:
     kind: Deployment
+# The member-plane PriorityClass keeps its API-contract name (#15): patches
+# run before the namePrefix above, so this one only stamps the canonical
+# name as an annotation; the replacement below runs after the prefix and
+# copies it back onto metadata.name. See ../priorityclass.
+- path: priorityclass_name_patch.yaml
+  target:
+    kind: PriorityClass
+
+replacements:
+- source:
+    kind: PriorityClass
+    fieldPath: metadata.annotations.[etcd-multicluster.managed.openshift.io/priority-class-name]
+  targets:
+  - select:
+      kind: PriorityClass
+    fieldPaths:
+    - metadata.name
 
 # Uncomment the patches line if you enable Metrics and CertManager
 # [METRICS-WITH-CERTS] To enable metrics protected with certManager, uncomment the following line.

@@ -42,6 +42,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	memberv1alpha1 "github.com/openshift/etcd-multicluster-member-operator/api/v1alpha1"
+	"github.com/openshift/etcd-multicluster-member-operator/pkg/effectiveconfig"
 	"github.com/openshift/etcd-multicluster-member-operator/pkg/etcdbinary"
 )
 
@@ -226,6 +227,20 @@ func (r *MemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	// condition is written (reconcilePaused).
 	if member.Annotations[memberv1alpha1.AnnotationPaused] == "true" {
 		return r.reconcilePaused(ctx, &member)
+	}
+
+	// Fail closed on an effective configuration the renderer cannot launch
+	// (#15). The CRD schema and the admission webhook reject it first, but
+	// a Member that slipped past them — a webhook outage, an older CRD —
+	// must never have a pod shaped by a config the renderer does not
+	// support, so nothing is created below: no Service, PVC, ConfigMap or
+	// Pod. The error requeues with backoff; the event says why.
+	if cfg := member.Spec.EffectiveConfig; cfg != nil {
+		if errs := effectiveconfig.Validate(cfg); len(errs) > 0 {
+			err := fmt.Errorf("invalid spec.effectiveConfig: %s", errs.ToAggregate())
+			r.record(&member, "Warning", "EffectiveConfigInvalid", err.Error())
+			return ctrl.Result{}, err
+		}
 	}
 
 	// 1. The Service first: it is what makes the member reachable at the
@@ -1252,6 +1267,30 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32, r
 		"--peer-client-cert-auth=true",
 	}
 
+	// The legacy resources: what every member ran before an effective
+	// configuration existed (#15). A Member without one keeps them — and
+	// the whole rendered spec — byte for byte, so a member-operator
+	// upgrade drifts nothing.
+	resources := corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("100m"),
+			corev1.ResourceMemory: resource.MustParse("256Mi"),
+		},
+	}
+	priorityClassName := ""
+	// The effective workload configuration (#15): the canonical tuning
+	// flags, the resolved requests (and optional limits) and the pod's
+	// priority, on every launch — bootstrap, restore, restart and
+	// replacement alike, because they are static container args. The
+	// config is immutable, so this never drifts a standing pod; it shapes
+	// the next one.
+	if cfg := m.Spec.EffectiveConfig; cfg != nil {
+		resolved := effectiveconfig.Resolve(cfg)
+		etcdArgs = append(etcdArgs, resolved.EtcdArgs()...)
+		resources = resolved.Resources()
+		priorityClassName = resolved.PriorityClassName
+	}
+
 	wiped := "true"
 	if !dataWiped {
 		wiped = "false"
@@ -1349,9 +1388,10 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32, r
 			Labels:      memberLabels(m),
 		},
 		Spec: corev1.PodSpec{
-			DNSPolicy:    corev1.DNSClusterFirst,
-			NodeSelector: nodeSelector,
-			Affinity:     &corev1.Affinity{NodeAffinity: nodeAffinity, PodAntiAffinity: memberAntiAffinity()},
+			DNSPolicy:         corev1.DNSClusterFirst,
+			NodeSelector:      nodeSelector,
+			Affinity:          &corev1.Affinity{NodeAffinity: nodeAffinity, PodAntiAffinity: memberAntiAffinity()},
+			PriorityClassName: priorityClassName,
 			// The etcd-version stamp is the FIRST init container (#44), the
 			// data wipe the second (#4) — founders and joiners alike.
 			InitContainers: []corev1.Container{etcdVersionInit(m.Spec.Image), dataWipeInitContainer(m.Spec.Image)},
@@ -1363,12 +1403,7 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32, r
 				Args:         etcdArgs,
 				Env:          env,
 				VolumeMounts: volumeMounts,
-				Resources: corev1.ResourceRequirements{
-					Requests: corev1.ResourceList{
-						corev1.ResourceCPU:    resource.MustParse("100m"),
-						corev1.ResourceMemory: resource.MustParse("256Mi"),
-					},
-				},
+				Resources:    resources,
 				ReadinessProbe: &corev1.Probe{
 					ProbeHandler: corev1.ProbeHandler{
 						Exec: &corev1.ExecAction{
@@ -1387,7 +1422,7 @@ func memberPod(m *memberv1alpha1.Member, dataWiped bool, clientNodePort int32, r
 					// The OpenShift etcd image's etcdctl runs under the
 					// strict-FIPS Go runtime; a TLS handshake plus the
 					// linearized health read can exceed the probe's 1s
-					// default on the member's 100m CPU request (#16).
+					// default on a legacy member's 100m CPU request (#16).
 					TimeoutSeconds: 5,
 				},
 			}},
