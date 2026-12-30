@@ -81,6 +81,14 @@ const (
 	// pathOwner is the owner provenance path in rejection messages.
 	pathOwner = "spec.owner"
 
+	// pathEffectiveConfig is the effective workload configuration path in
+	// rejection messages (#15).
+	pathEffectiveConfig = "spec.effectiveConfig"
+
+	// pathVerifiedArchitectures is the platform scheduling restriction
+	// path in rejection messages (#15).
+	pathVerifiedArchitectures = "spec.verifiedArchitectures"
+
 	// Assertion fragments that recur across the tables.
 	pathQuorumName = "spec.quorumName"
 	pathMemberName = "spec.memberName"
@@ -149,6 +157,25 @@ func completeOwner() memberv1alpha1.MemberOwner {
 		Namespace: fixtureQuorum,
 		Name:      fixtureQuorum,
 		UID:       fixtureOwnerUID,
+	}
+}
+
+// effectiveConfig is the tuned effective workload configuration the #15
+// mutation cases project: a valid, fully explicit config, the shape the
+// control operator resolves for a quorum whose user set every knob.
+func effectiveConfig() *memberv1alpha1.MemberEffectiveConfig {
+	return &memberv1alpha1.MemberEffectiveConfig{
+		BackendQuotaBytes:       8589934592,
+		SnapshotCount:           20000,
+		HeartbeatIntervalMillis: 200,
+		ElectionTimeoutMillis:   4000,
+		CPURequestMillis:        300,
+		MemoryRequestBytes:      629145600,
+		PriorityClassName:       "etcd-multicluster-member",
+		LogLevel:                "Normal",
+		MetricsLevel:            "Extensive",
+		TLSMinVersion:           "VersionTLS12",
+		TLSCipherSuites:         []string{"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"},
 	}
 }
 
@@ -274,6 +301,87 @@ func TestValidateCreate(t *testing.T) {
 		m.Spec.InitialClusterState = stateExisting
 		_, err := validator.ValidateCreate(ctx, m)
 		rejected(t, err, pathRestore, "founding member")
+	})
+
+	t.Run("effective workload configuration (#15)", func(t *testing.T) {
+		t.Run("accepts an empty config, the production baseline", func(t *testing.T) {
+			m := liveMember()
+			m.Spec.EffectiveConfig = &memberv1alpha1.MemberEffectiveConfig{}
+			if _, err := validator.ValidateCreate(ctx, m); err != nil {
+				t.Errorf("expected an empty effectiveConfig to be admitted, got %v", err)
+			}
+		})
+		t.Run("accepts a fully explicit valid config", func(t *testing.T) {
+			m := liveMember()
+			m.Spec.EffectiveConfig = effectiveConfig()
+			if _, err := validator.ValidateCreate(ctx, m); err != nil {
+				t.Errorf("expected a valid effectiveConfig to be admitted, got %v", err)
+			}
+		})
+		t.Run("rejects a heartbeat without its election timeout", func(t *testing.T) {
+			m := liveMember()
+			m.Spec.EffectiveConfig = effectiveConfig()
+			m.Spec.EffectiveConfig.ElectionTimeoutMillis = 0
+			_, err := validator.ValidateCreate(ctx, m)
+			rejected(t, err, pathEffectiveConfig, "creation-time pair")
+		})
+		t.Run("rejects an election timeout under ten heartbeats", func(t *testing.T) {
+			m := liveMember()
+			m.Spec.EffectiveConfig = effectiveConfig()
+			m.Spec.EffectiveConfig.ElectionTimeoutMillis = 1999
+			_, err := validator.ValidateCreate(ctx, m)
+			rejected(t, err, pathEffectiveConfig, "at least ten times")
+		})
+		t.Run("rejects a cipher list under a TLS 1.3 minimum", func(t *testing.T) {
+			m := liveMember()
+			m.Spec.EffectiveConfig = effectiveConfig()
+			m.Spec.EffectiveConfig.TLSMinVersion = "VersionTLS13"
+			_, err := validator.ValidateCreate(ctx, m)
+			rejected(t, err, pathEffectiveConfig, "no configurable cipher list")
+		})
+		t.Run("rejects an unsupported cipher suite", func(t *testing.T) {
+			m := liveMember()
+			m.Spec.EffectiveConfig = effectiveConfig()
+			m.Spec.EffectiveConfig.TLSCipherSuites = []string{"TLS_RSA_WITH_AES_128_CBC_SHA"}
+			_, err := validator.ValidateCreate(ctx, m)
+			rejected(t, err, pathEffectiveConfig, "Unsupported value")
+		})
+		t.Run("rejects a limit below its request", func(t *testing.T) {
+			m := liveMember()
+			m.Spec.EffectiveConfig = effectiveConfig()
+			m.Spec.EffectiveConfig.CPULimitMillis = 299
+			_, err := validator.ValidateCreate(ctx, m)
+			rejected(t, err, pathEffectiveConfig, "greater than or equal to cpuRequestMillis")
+		})
+	})
+
+	t.Run("verified architectures (#15)", func(t *testing.T) {
+		t.Run("accepts a single verified architecture", func(t *testing.T) {
+			m := liveMember()
+			m.Spec.VerifiedArchitectures = []string{memberv1alpha1.ArchAMD64}
+			if _, err := validator.ValidateCreate(ctx, m); err != nil {
+				t.Errorf("expected a single verified architecture to be admitted, got %v", err)
+			}
+		})
+		t.Run("accepts a set of verified architectures", func(t *testing.T) {
+			m := liveMember()
+			m.Spec.VerifiedArchitectures = []string{memberv1alpha1.ArchAMD64, memberv1alpha1.ArchARM64}
+			if _, err := validator.ValidateCreate(ctx, m); err != nil {
+				t.Errorf("expected a set of verified architectures to be admitted, got %v", err)
+			}
+		})
+		t.Run("rejects an unsupported architecture", func(t *testing.T) {
+			m := liveMember()
+			m.Spec.VerifiedArchitectures = []string{"riscv64"}
+			_, err := validator.ValidateCreate(ctx, m)
+			rejected(t, err, pathVerifiedArchitectures, "Unsupported value")
+		})
+		t.Run("rejects a duplicate architecture", func(t *testing.T) {
+			m := liveMember()
+			m.Spec.VerifiedArchitectures = []string{memberv1alpha1.ArchAMD64, memberv1alpha1.ArchAMD64}
+			_, err := validator.ValidateCreate(ctx, m)
+			rejected(t, err, pathVerifiedArchitectures, "Duplicate value")
+		})
 	})
 
 	cases := []struct {
@@ -490,6 +598,104 @@ func TestValidateUpdate(t *testing.T) {
 		t.Run("rejects clearing the restore", func(t *testing.T) {
 			_, err := validator.ValidateUpdate(ctx, restored(), liveMember())
 			rejected(t, err, pathRestore, msgImmutable)
+		})
+	})
+
+	t.Run("effective workload configuration (#15)", func(t *testing.T) {
+		configured := func() *memberv1alpha1.Member {
+			m := liveMember()
+			m.Spec.EffectiveConfig = effectiveConfig()
+			return m
+		}
+		t.Run("admits an unchanged config on a re-publish", func(t *testing.T) {
+			// What control does every reconcile; a false reject here breaks
+			// the whole system.
+			if _, err := validator.ValidateUpdate(ctx, configured(), configured()); err != nil {
+				t.Errorf("expected an unchanged effectiveConfig to be admitted, got %v", err)
+			}
+		})
+		t.Run("rejects adding a config to a legacy Member", func(t *testing.T) {
+			_, err := validator.ValidateUpdate(ctx, liveMember(), configured())
+			rejected(t, err, pathEffectiveConfig, msgImmutable)
+		})
+		t.Run("rejects clearing a set config", func(t *testing.T) {
+			_, err := validator.ValidateUpdate(ctx, configured(), liveMember())
+			rejected(t, err, pathEffectiveConfig, msgImmutable)
+		})
+		t.Run("rejects a tuned change to each field", func(t *testing.T) {
+			mutations := []struct {
+				name   string
+				mutate func(*memberv1alpha1.MemberEffectiveConfig)
+			}{
+				{"backendQuotaBytes", func(c *memberv1alpha1.MemberEffectiveConfig) { c.BackendQuotaBytes = 4294967296 }},
+				{"snapshotCount", func(c *memberv1alpha1.MemberEffectiveConfig) { c.SnapshotCount = 10000 }},
+				{"raft timing", func(c *memberv1alpha1.MemberEffectiveConfig) {
+					c.HeartbeatIntervalMillis, c.ElectionTimeoutMillis = 100, 1000
+				}},
+				{"resources", func(c *memberv1alpha1.MemberEffectiveConfig) { c.CPURequestMillis = 500 }},
+				{"priority", func(c *memberv1alpha1.MemberEffectiveConfig) { c.PriorityClassName = "site-etcd" }},
+				{"logLevel", func(c *memberv1alpha1.MemberEffectiveConfig) { c.LogLevel = "Debug" }},
+				{"metricsLevel", func(c *memberv1alpha1.MemberEffectiveConfig) { c.MetricsLevel = "Basic" }},
+				{"tlsMinVersion", func(c *memberv1alpha1.MemberEffectiveConfig) { c.TLSMinVersion = "VersionTLS13" }},
+				{"tlsCipherSuites", func(c *memberv1alpha1.MemberEffectiveConfig) {
+					c.TLSCipherSuites = []string{"TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"}
+				}},
+			}
+			for _, tc := range mutations {
+				t.Run(tc.name, func(t *testing.T) {
+					oldM, newM := configured(), configured()
+					tc.mutate(newM.Spec.EffectiveConfig)
+					_, err := validator.ValidateUpdate(ctx, oldM, newM)
+					rejected(t, err, pathEffectiveConfig, msgImmutable)
+				})
+			}
+		})
+	})
+
+	t.Run("verified architectures (#15)", func(t *testing.T) {
+		restricted := func() *memberv1alpha1.Member {
+			m := liveMember()
+			m.Spec.VerifiedArchitectures = []string{memberv1alpha1.ArchAMD64, memberv1alpha1.ArchARM64}
+			return m
+		}
+		t.Run("admits an unchanged set on a re-publish", func(t *testing.T) {
+			// What control does every reconcile; a false reject here breaks
+			// the whole system.
+			if _, err := validator.ValidateUpdate(ctx, restricted(), restricted()); err != nil {
+				t.Errorf("expected an unchanged verifiedArchitectures to be admitted, got %v", err)
+			}
+		})
+		t.Run("admits a re-publish in another order: the field is a set", func(t *testing.T) {
+			oldM, newM := restricted(), restricted()
+			newM.Spec.VerifiedArchitectures = []string{memberv1alpha1.ArchARM64, memberv1alpha1.ArchAMD64}
+			if _, err := validator.ValidateUpdate(ctx, oldM, newM); err != nil {
+				t.Errorf("expected a reordered set to be admitted, got %v", err)
+			}
+		})
+		t.Run("admits an empty list on a Member born without the field", func(t *testing.T) {
+			oldM, newM := liveMember(), liveMember()
+			newM.Spec.VerifiedArchitectures = []string{}
+			if _, err := validator.ValidateUpdate(ctx, oldM, newM); err != nil {
+				t.Errorf("expected nil and empty to mean the same unset state, got %v", err)
+			}
+		})
+		t.Run("rejects adding an architecture to a Member born without one", func(t *testing.T) {
+			_, err := validator.ValidateUpdate(ctx, liveMember(), restricted())
+			rejected(t, err, pathVerifiedArchitectures, msgImmutable)
+		})
+		t.Run("rejects clearing a set restriction", func(t *testing.T) {
+			_, err := validator.ValidateUpdate(ctx, restricted(), liveMember())
+			rejected(t, err, pathVerifiedArchitectures, msgImmutable)
+		})
+		t.Run("rejects changing and growing a set restriction", func(t *testing.T) {
+			oldM, newM := restricted(), restricted()
+			newM.Spec.VerifiedArchitectures = []string{memberv1alpha1.ArchPPC64LE}
+			_, err := validator.ValidateUpdate(ctx, oldM, newM)
+			rejected(t, err, pathVerifiedArchitectures, msgImmutable)
+
+			newM.Spec.VerifiedArchitectures = []string{memberv1alpha1.ArchAMD64, memberv1alpha1.ArchARM64, memberv1alpha1.ArchS390X}
+			_, err = validator.ValidateUpdate(ctx, oldM, newM)
+			rejected(t, err, pathVerifiedArchitectures, msgImmutable)
 		})
 	})
 

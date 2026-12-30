@@ -137,6 +137,213 @@ spec:
                 maxLength: 1024
                 minLength: 1
                 type: string
+              effectiveConfig:
+                description: |-
+                  effectiveConfig is the member's effective workload configuration:
+                  the resolved tuning the control operator projects at member
+                  creation, rendered by the data-plane operator as canonical etcd
+                  flags, container resources and the pod's priority on every launch —
+                  first bootstrap, snapshot restore, restart and replacement alike.
+                  When set, it is immutable for the member's life: tuning changes roll
+                  out through member replacement, exactly like image changes. Every
+                  field it leaves unset resolves to the production baseline, so an
+                  entirely empty config is a valid way to opt a member into that
+                  baseline. When omitted, the member carries no effective
+                  configuration: nothing is defaulted into it and its render — pod
+                  template, hash, flags and resources — stays byte for byte what a
+                  Member created before this field existed renders.
+
+                  #15: the baseline is the HyperShift production posture (8 GiB
+                  backend quota, a Raft snapshot every 10,000 entries, the 100/1000 ms
+                  Raft timing pair, 300m/600Mi requests with no limits, the
+                  etcd-multicluster-member non-preempting priority class, normal
+                  logging, extensive metrics, a TLS 1.2 minimum). The control operator
+                  resolves the baseline for fresh quorums and projects the result
+                  here; pre-existing quorums keep their legacy settings until the
+                  operator or user explicitly adopts them.
+                minProperties: 0
+                properties:
+                  backendQuotaBytes:
+                    default: 8589934592
+                    description: |-
+                      backendQuotaBytes is the etcd backend quota, in bytes
+                      (--quota-backend-bytes). When omitted, the default is 8589934592
+                      (8 GiB), which is part of the API contract. The value must be
+                      between 1073741824 (1 GiB) and 8589934592 (8 GiB), inclusive: 8 GiB
+                      is the largest supported quota.
+                    format: int64
+                    maximum: 8589934592
+                    minimum: 1073741824
+                    type: integer
+                  cpuLimitMillis:
+                    description: |-
+                      cpuLimitMillis is the etcd container's CPU limit, in millicores.
+                      When omitted, the container carries no CPU limit. When set, the
+                      value must be between 10 and 32000, inclusive, and greater than or
+                      equal to cpuRequestMillis.
+                    format: int32
+                    maximum: 32000
+                    minimum: 10
+                    type: integer
+                  cpuRequestMillis:
+                    default: 300
+                    description: |-
+                      cpuRequestMillis is the etcd container's CPU request, in millicores.
+                      When omitted, the default is 300 (300m), which is part of the API
+                      contract. The value must be between 10 and 32000, inclusive.
+                    format: int32
+                    maximum: 32000
+                    minimum: 10
+                    type: integer
+                  electionTimeoutMillis:
+                    description: |-
+                      electionTimeoutMillis is the Raft election timeout, in milliseconds
+                      (--election-timeout), one value for the whole quorum. It is a
+                      creation-time pair with heartbeatIntervalMillis: both must be set
+                      together, or both left unset for the 100/1000 default. The value
+                      must be between 1000 and 50000, inclusive, and at least ten times
+                      heartbeatIntervalMillis.
+                    format: int32
+                    maximum: 50000
+                    minimum: 1000
+                    type: integer
+                  heartbeatIntervalMillis:
+                    description: |-
+                      heartbeatIntervalMillis is the Raft heartbeat interval, in
+                      milliseconds (--heartbeat-interval), one value for the whole quorum.
+                      It is a creation-time pair with electionTimeoutMillis: both must be
+                      set together, or both left unset for the 100/1000 default. The value
+                      must be between 100 and 5000, inclusive.
+                    format: int32
+                    maximum: 5000
+                    minimum: 100
+                    type: integer
+                  logLevel:
+                    default: Normal
+                    description: |-
+                      logLevel selects the etcd log level (--log-level). When set to
+                      Normal, etcd logs at info. When set to Debug, etcd logs at debug.
+                      When omitted, the default is Normal, which is part of the API
+                      contract.
+                    enum:
+                    - Normal
+                    - Debug
+                    type: string
+                  memoryLimitBytes:
+                    description: |-
+                      memoryLimitBytes is the etcd container's memory limit, in bytes.
+                      When omitted, the container carries no memory limit. When set, the
+                      value must be between 33554432 (32Mi) and 68719476736 (64Gi),
+                      inclusive, and greater than or equal to memoryRequestBytes.
+                    format: int64
+                    maximum: 68719476736
+                    minimum: 33554432
+                    type: integer
+                  memoryRequestBytes:
+                    default: 629145600
+                    description: |-
+                      memoryRequestBytes is the etcd container's memory request, in bytes.
+                      When omitted, the default is 629145600 (600Mi), which is part of the
+                      API contract. The value must be between 33554432 (32Mi) and
+                      68719476736 (64Gi), inclusive.
+                    format: int64
+                    maximum: 68719476736
+                    minimum: 33554432
+                    type: integer
+                  metricsLevel:
+                    default: Extensive
+                    description: |-
+                      metricsLevel selects the etcd metrics exposure (--metrics). When set
+                      to Basic, only basic metrics are served. When set to Extensive,
+                      extensive metrics are served. When omitted, the default is
+                      Extensive, which is part of the API contract.
+                    enum:
+                    - Basic
+                    - Extensive
+                    type: string
+                  priorityClassName:
+                    default: etcd-multicluster-member
+                    description: |-
+                      priorityClassName names the member pod's PriorityClass. When
+                      omitted, the default is etcd-multicluster-member, which is part of
+                      the API contract: the member manifests install a non-global-default,
+                      non-preempting class of that name, and the plane must have the class
+                      before a member referencing it is created; a site may substitute its
+                      own class by name. It must not be empty, must be at most 253
+                      characters, and must be a DNS subdomain.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                    x-kubernetes-validations:
+                    - message: priorityClassName must be a DNS subdomain
+                      rule: self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')
+                  snapshotCount:
+                    default: 10000
+                    description: |-
+                      snapshotCount is the number of Raft entries between Raft snapshots
+                      (--snapshot-count). When omitted, the default is 10000, which is
+                      part of the API contract. The value must be between 1000 and 100000,
+                      inclusive. Raft snapshots bound catch-up and disk churn; they are
+                      not backups.
+                    format: int32
+                    maximum: 100000
+                    minimum: 1000
+                    type: integer
+                  tlsCipherSuites:
+                    description: |-
+                      tlsCipherSuites names the TLS 1.2 cipher suites of the member's
+                      client and peer listeners, in order, by IANA name (--cipher-suites).
+                      When omitted, the Go runtime's secure defaults apply. Each entry
+                      must be between 1 and 64 characters and one of
+                      TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                      TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                      TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                      TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                      TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 or
+                      TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256. The list must contain
+                      at least 1 and at most 6 entries and requires a TLS 1.2 minimum.
+                    items:
+                      maxLength: 64
+                      minLength: 1
+                      type: string
+                    maxItems: 6
+                    minItems: 1
+                    type: array
+                    x-kubernetes-list-type: atomic
+                    x-kubernetes-validations:
+                    - message: tlsCipherSuites supports only the secure TLS 1.2 AEAD
+                        suites
+                      rule: self.all(x, x in ['TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256','TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384','TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256','TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384','TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256','TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256'])
+                  tlsMinVersion:
+                    default: VersionTLS12
+                    description: |-
+                      tlsMinVersion is the minimum TLS version of the member's client and
+                      peer listeners (--tls-min-version). When set to VersionTLS12, the
+                      minimum is TLS 1.2. When set to VersionTLS13, the minimum is TLS 1.3
+                      and tlsCipherSuites must be unset, because TLS 1.3 suites are not
+                      configurable. When omitted, the default is VersionTLS12, which is
+                      part of the API contract. Curve preferences are not configurable and
+                      no field exists for them.
+                    enum:
+                    - VersionTLS12
+                    - VersionTLS13
+                    type: string
+                type: object
+                x-kubernetes-validations:
+                - message: 'heartbeatIntervalMillis and electionTimeoutMillis are
+                    a creation-time pair: set both or neither'
+                  rule: (has(self.heartbeatIntervalMillis) && has(self.electionTimeoutMillis))
+                    || (!has(self.heartbeatIntervalMillis) && !has(self.electionTimeoutMillis))
+                - message: electionTimeoutMillis must be at least ten times heartbeatIntervalMillis
+                  rule: '!has(self.heartbeatIntervalMillis) || !has(self.electionTimeoutMillis)
+                    || self.electionTimeoutMillis >= 10 * self.heartbeatIntervalMillis'
+                - message: cpuLimitMillis must be greater than or equal to cpuRequestMillis
+                  rule: '!has(self.cpuLimitMillis) || self.cpuLimitMillis >= self.cpuRequestMillis'
+                - message: memoryLimitBytes must be greater than or equal to memoryRequestBytes
+                  rule: '!has(self.memoryLimitBytes) || self.memoryLimitBytes >= self.memoryRequestBytes'
+                - message: tlsCipherSuites requires a TLS 1.2 minimum; TLS 1.3 has
+                    no configurable cipher list
+                  rule: '!has(self.tlsCipherSuites) || self.tlsMinVersion == ''VersionTLS12'''
               image:
                 description: |-
                   image is the operand image reference for the etcd member. It must
@@ -393,6 +600,55 @@ spec:
                 - caSecretName
                 - certSecretName
                 type: object
+              verifiedArchitectures:
+                description: |-
+                  verifiedArchitectures is the member's platform scheduling
+                  restriction: the linux GOARCH values — the kubernetes.io/arch node
+                  label values — on which the member's image has been verified to run
+                  the member's etcd arguments. It is written once at member creation
+                  by the control operator and is immutable for the member's life:
+                  architecture changes roll out through member replacement, exactly
+                  like image changes. The data-plane operator projects it as native
+                  scheduler constraints on every workload it renders for the member —
+                  the one member pod of a first start, a restart, a snapshot restore
+                  and a replacement alike. A single architecture renders as
+                  kubernetes.io/os=linux and kubernetes.io/arch entries of the pod's
+                  nodeSelector, ANDed with the zone and the hostPath hostname pin; a
+                  set of architectures renders the same kubernetes.io/os=linux entry
+                  plus a required node affinity whose one term admits any listed
+                  architecture — the only OR-ed term in the render, so every term a
+                  node can match on still enforces the restriction. The restriction
+                  is purely additive: the zone, the hostPath hostname pin and a
+                  PVC-backed member's preferred node affinity are preserved
+                  unchanged. When omitted, the member carries no architecture
+                  restriction and renders byte for byte what a Member created before
+                  this field existed rendered. The list must contain at least one and
+                  at most four entries, with no duplicates; each entry must be one of
+                  the supported linux GOARCH values: amd64, arm64, ppc64le or s390x.
+
+                  #15: the receiving half of the destination contract between the two
+                  operators. The control operator runs the image+arguments probe and
+                  lists here exactly the architectures it verified — a non-founder
+                  replacement may only carry architectures the probe passed; the
+                  data plane cannot verify the probe itself, so admission checks the
+                  syntax and this projection enforces the result. There are no
+                  user-facing EtcdCluster knobs for it: what control projects is
+                  decided by its own probe, never by a user. Supporting another
+                  architecture is a coordinated API change: the CRD allowlist below
+                  and SupportedVerifiedArchitectures state the same values and move
+                  together.
+                items:
+                  maxLength: 8
+                  minLength: 1
+                  type: string
+                maxItems: 4
+                minItems: 1
+                type: array
+                x-kubernetes-list-type: set
+                x-kubernetes-validations:
+                - message: 'each verifiedArchitecture must be one of the supported
+                    linux GOARCH values: amd64, arm64, ppc64le, s390x'
+                  rule: self.all(a, a in ['amd64','arm64','ppc64le','s390x'])
               volumeClaimTemplates:
                 description: |-
                   volumeClaimTemplates are the PVC templates backing this member's data,
@@ -662,6 +918,31 @@ spec:
             description: status defines the observed state of Member
             minProperties: 1
             properties:
+              appliedConfigHash:
+                description: |-
+                  appliedConfigHash is the canonical identity of the effective
+                  workload configuration observed RUNNING on the member's pod (#15):
+                  the fingerprint of the resolved spec.effectiveConfig, reported only
+                  once the live pod exists, matches the currently rendered template
+                  (no PodTemplateStale condition) and is running and ready — never
+                  merely derived from spec. It is the proof the control operator's
+                  roll gate requires before advancing: an older member operator that
+                  renders no effective configuration reports nothing here, a pod
+                  rendered by an older template reports nothing here, and a drifted or
+                  deleted pod clears it. A member without spec.effectiveConfig (the
+                  legacy render) never reports one: there is no configuration to
+                  observe, and the value stays empty while the pod's other
+                  observations stand. It is 16 lowercase hex characters, the same
+                  fingerprint convention as the pod template hash, derived by
+                  pkg/effectiveconfig — the package the control operator vendors — so
+                  both operators compute the same identity from the same resolved
+                  values. When omitted, no applied configuration is proven.
+                maxLength: 16
+                minLength: 1
+                type: string
+                x-kubernetes-validations:
+                - message: must be 16 lowercase hex characters
+                  rule: self.matches('^[0-9a-f]{16}$')
               clientNodePort:
                 description: |-
                   clientNodePort is the NodePort the plane's API server assigned to
@@ -818,6 +1099,19 @@ spec:
                   podName is the member pod's name. It must not be empty and must be
                   at most 253 characters.
                 maxLength: 253
+                minLength: 1
+                type: string
+              podUID:
+                description: |-
+                  podUID is the UID of the member pod the status was observed from
+                  (#15). Like podIP it belongs to exactly one pod and is NOT retained
+                  while the pod is gone: the control operator reads the live pod and
+                  requires its UID to match, so an observation — the applied
+                  configuration identity below, the measured version — can never be
+                  attributed to a pod that no longer exists, and a member whose pod
+                  was recreated reports empty until the new pod is observed. When
+                  omitted, no pod observation stands.
+                maxLength: 64
                 minLength: 1
                 type: string
             type: object

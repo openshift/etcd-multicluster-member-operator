@@ -3,13 +3,16 @@
 # access entry maps the data-plane administration role onto. The kind
 # harness binds the same ClusterRole to the quorum-control SA.
 #
-# The two trailing read-only grants serve operational availability
-# probing (#59, ADR-0052): the control operator reads the member
-# operator Deployment to detect MemberOperatorUnavailable and lists the
-# webhook Service's EndpointSlices to detect WebhookUnavailable. They
-# are deliberately narrow — read-only, one named Deployment, list-only
-# on EndpointSlices — and must stay in sync with the kind/ROSA copy in
-# the superproject (kind/manifests/dp-rbac.yaml).
+# Every rule maps to a named control-operator use; the contract carries
+# no wildcard verbs, resources or API groups, no nodes access beyond the
+# zone-fallback reads, and no cloud IAM anywhere (test/contract pins
+# both). The read-only grants serve operational availability probing
+# (#59, ADR-0052) — the member operator Deployment by name, the webhook
+# Service's EndpointSlices — and the #15 pre-flight checks: the
+# PriorityClass the roll is about to depend on, and the bound data claim
+# whose capacity a quota change needs. All five are deliberately narrow
+# and must stay in sync with the kind/ROSA copy in the superproject
+# (kind/manifests/dp-rbac.yaml).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -38,12 +41,29 @@ rules:
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    # Bound data capacity for a quota change (#15): the <member>-data
+    # claim the member operator creates in the quorum's namespace, read
+    # by name, get-only — never mutated, never listed. The claim is named
+    # after the member, so no resourceNames allowlist is possible; the
+    # control operator refuses to roll a quota the bound claim cannot
+    # hold, and a hostPath member has no claim to read at all.
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get"]
   - apiGroups: ["apps"]
     # Member-operator liveness for availability probing (#59, ADR-0052):
     # the one Deployment the control operator watches on each plane, by
     # name, read-only.
     resources: ["deployments"]
     resourceNames: ["etcd-multicluster-member-operator-controller-manager"]
+    verbs: ["get"]
+  - apiGroups: ["scheduling.k8s.io"]
+    # Priority-class availability before a disruptive move (#15): the
+    # class the roll is about to give the successor pod, read by name,
+    # get-only. A missing class must block the roll before any voter is
+    # taken down. The name is user-configurable (a site class), so no
+    # resourceNames allowlist is possible.
+    resources: ["priorityclasses"]
     verbs: ["get"]
   - apiGroups: ["discovery.k8s.io"]
     # Webhook readiness for availability probing (#59, ADR-0052): the
