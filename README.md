@@ -1,5 +1,7 @@
 # operator — data-plane member operator
 
+<img align="right" width="112" alt="etcd-multicluster-member-operator icon" src="config/assets/etcd-multicluster-member-operator-icon.png">
+
 The `Member` operator. It runs on each data plane (member cluster)
 and turns one `Member` object into one running etcd member.
 
