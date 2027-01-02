@@ -82,11 +82,12 @@ def main():
         if not crd.get("specDescriptors") or not crd.get("statusDescriptors"):
             errors.append(f"CSV owned CRD {crd.get('name')} missing specDescriptors or statusDescriptors")
 
-    # Extra bundled manifests: PriorityClass, control ClusterRole, metrics NetworkPolicy
+    # Extra bundled manifests: PriorityClass, control ClusterRole, metrics + webhook NetworkPolicies
     for fname in (
         "etcd-multicluster-member-priorityclass.yaml",
         "etcd-multicluster-control-clusterrole.yaml",
-        f"{PKG}-networkpolicy.json",
+        f"{PKG}-allow-metrics-traffic-networkpolicy.json",
+        f"{PKG}-allow-webhook-traffic-networkpolicy.json",
     ):
         if not (manifests_dir / fname).exists():
             errors.append(f"bundle missing required manifest {fname}")
