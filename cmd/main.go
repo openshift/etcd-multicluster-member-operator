@@ -146,17 +146,23 @@ func main() {
 	}
 
 	// The Member admission webhook serves with certificates the operator
-	// manages itself (#41; no cert-manager on the planes, ADR-0018). The
-	// certificate must exist before the webhook server accepts handshakes,
-	// hence before the manager starts. webhookPort < 0 is the documented
-	// escape hatch: no certificate management, no caBundle patching and no
-	// validator registration at all.
+	// manages itself when no external --webhook-cert-path is supplied (#41;
+	// no cert-manager on the planes, ADR-0018). When installed via OLM
+	// webhookdefinitions, OLM mounts its managed serving certificate at
+	// --webhook-cert-path (/apiserver.local.config/certificates) and owns
+	// the ValidatingWebhookConfiguration, so self-managed PKI is skipped
+	// while the validator remains registered. webhookPort < 0 is the
+	// documented escape hatch: no certificate management, no caBundle
+	// patching and no validator registration at all.
 	cfg := ctrl.GetConfigOrDie()
-	certs := ensureWebhookCerts(webhookPort, operatorNamespace, cfg)
-	if certs != nil {
-		webhookServerOptions.TLSOpts = append(webhookServerOptions.TLSOpts, func(c *tls.Config) {
-			c.GetCertificate = certs.GetCertificate
-		})
+	var certs *webhookv1alpha1.WebhookCerts
+	if shouldManageWebhookCerts(webhookPort, webhookCertPath) {
+		certs = ensureWebhookCerts(webhookPort, operatorNamespace, cfg)
+		if certs != nil {
+			webhookServerOptions.TLSOpts = append(webhookServerOptions.TLSOpts, func(c *tls.Config) {
+				c.GetCertificate = certs.GetCertificate
+			})
+		}
 	}
 
 	if len(webhookCertPath) > 0 {
@@ -254,14 +260,17 @@ func main() {
 		os.Exit(1)
 	}
 
-	// The admission rules are enforced on the plane itself (#41); the
-	// certificate lifecycle (caBundle patch at start, hourly rotation
-	// check) runs as a manager runnable.
-	if certs != nil {
+	// The admission rules are enforced on the plane itself (#41). The
+	// validator registers whenever webhookPort >= 0 (both self-managed PKI
+	// and OLM-mounted --webhook-cert-path); the self-managed certificate
+	// lifecycle runnable runs only when the operator owns its own PKI.
+	if shouldRegisterWebhook(webhookPort) {
 		if err := webhookv1alpha1.SetupMemberWebhookWithManager(mgr); err != nil {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "Member")
 			os.Exit(1)
 		}
+	}
+	if certs != nil {
 		if err := mgr.Add(certs); err != nil {
 			setupLog.Error(err, "Failed to add the webhook certificate runnable")
 			os.Exit(1)
@@ -282,6 +291,21 @@ func main() {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}
+}
+
+// shouldRegisterWebhook reports whether the Member validating admission
+// webhook should be registered with the manager.
+func shouldRegisterWebhook(webhookPort int) bool {
+	return webhookPort >= 0
+}
+
+// shouldManageWebhookCerts reports whether the operator should mint and
+// rotate its own webhook serving PKI and patch the kustomize
+// ValidatingWebhookConfiguration. When --webhook-cert-path is supplied (for
+// example by OLM webhookdefinitions), the external certificate manager owns
+// both the serving certificate and the webhook configuration.
+func shouldManageWebhookCerts(webhookPort int, webhookCertPath string) bool {
+	return shouldRegisterWebhook(webhookPort) && webhookCertPath == ""
 }
 
 // ensureWebhookCerts loads or mints the Member webhook's serving

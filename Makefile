@@ -118,11 +118,11 @@ lint-config: golangci-lint ## Verify golangci-lint linter configuration
 
 .PHONY: build
 build: manifests generate fmt vet ## Build manager binary.
-	go build -o bin/manager cmd/main.go
+	go build -o bin/manager ./cmd
 
 .PHONY: run
 run: manifests generate fmt vet ## Run a controller from your host.
-	go run ./cmd/main.go
+	go run ./cmd
 
 # If you wish to build the manager image targeting other platforms you can use the --platform flag.
 # (i.e. docker build --platform linux/arm64). However, you must enable docker buildKit for it.
@@ -160,6 +160,26 @@ build-installer: manifests generate kustomize ## Generate a consolidated YAML wi
 	mkdir -p dist
 	cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG}
 	"$(KUSTOMIZE)" build config/default > dist/install.yaml
+
+VERSION ?= 0.1.0
+BUNDLE_IMG ?= ghcr.io/openshift/etcd-multicluster-member-operator-bundle:v$(VERSION)
+BUNDLE_DIR ?= dist/bundle
+REPLACES_CSV ?=
+
+.PHONY: bundle
+bundle: manifests ## Generate SDK-free registry+v1 OLM bundle (requires IMG=<repo>@sha256:...).
+	python3 hack/build-bundle.py "$(VERSION)" "$(IMG)" "$(BUNDLE_DIR)" $(if $(REPLACES_CSV),"$(REPLACES_CSV)")
+	python3 hack/validate-bundle.py "$(BUNDLE_DIR)"
+
+.PHONY: bundle-validate
+bundle-validate: ## Validate an already-generated OLM bundle directory.
+	python3 hack/validate-bundle.py "$(BUNDLE_DIR)"
+
+.PHONY: bundle-build
+bundle-build: ## Build multi-arch registry+v1 OLM bundle image into a local manifest.
+	$(CONTAINER_TOOL) manifest rm "$(BUNDLE_IMG)" 2>/dev/null || true
+	$(CONTAINER_TOOL) manifest create "$(BUNDLE_IMG)"
+	$(CONTAINER_TOOL) build --platform linux/amd64,linux/arm64 --manifest "$(BUNDLE_IMG)" -f "$(BUNDLE_DIR)/Containerfile" "$(BUNDLE_DIR)"
 
 ##@ Deployment
 
