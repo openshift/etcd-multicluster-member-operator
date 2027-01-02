@@ -1,0 +1,24 @@
+# Allow ingress to the webhook server's pod port (9443) from all sources.
+# The Kubernetes API server (or ROSA HCP Konnectivity agent) uses the webhook
+# Service to reach admission webhooks. Without this policy, bundling
+# allow-metrics-traffic.yaml switches the manager pod to default-deny ingress
+# and blocks port 9443.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  labels:
+    app.kubernetes.io/name: operator
+    app.kubernetes.io/managed-by: kustomize
+  name: allow-webhook-traffic
+  namespace: system
+spec:
+  podSelector:
+    matchLabels:
+      control-plane: controller-manager
+      app.kubernetes.io/name: operator
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - port: 9443
+          protocol: TCP

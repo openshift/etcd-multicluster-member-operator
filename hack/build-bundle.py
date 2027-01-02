@@ -73,7 +73,8 @@ def main():
     leader_path = ROOT / "config" / "rbac" / "leader_election_role.yaml"
     control_role_path = ROOT / "config" / "rbac" / "control_role.yaml"
     priority_class_path = ROOT / "config" / "priorityclass" / "priorityclass.yaml"
-    netpol_path = ROOT / "config" / "network-policy" / "allow-metrics-traffic.yaml"
+    netpol_metrics_path = ROOT / "config" / "network-policy" / "allow-metrics-traffic.yaml"
+    netpol_webhook_path = ROOT / "config" / "network-policy" / "allow-webhook-traffic.yaml"
     icon_path = ROOT / "config" / "assets" / "etcd-multicluster-member-operator-icon.png"
     crd_paths = sorted(
         (ROOT / "config" / "crd" / "bases").glob("etcd-multicluster.managed.openshift.io_*.yaml")
@@ -85,7 +86,8 @@ def main():
         leader_path,
         control_role_path,
         priority_class_path,
-        netpol_path,
+        netpol_metrics_path,
+        netpol_webhook_path,
         icon_path,
     ):
         if not p.exists():
@@ -144,19 +146,28 @@ def main():
     shutil.copy2(priority_class_path, out / "manifests" / "etcd-multicluster-member-priorityclass.yaml")
     shutil.copy2(control_role_path, out / "manifests" / "etcd-multicluster-control-clusterrole.yaml")
 
-    # Bundle the metrics NetworkPolicy with namespace stripped (OLM places it
-    # in the CSV's target namespace) and podSelector aligned with the CSV Deployment.
-    pols = [d for d in yq_json_docs(netpol_path) if d and d.get("kind") == "NetworkPolicy"]
-    if len(pols) != 1:
-        sys.exit(f"expected 1 NetworkPolicy in {netpol_path}, found {len(pols)}")
-    pol = pols[0]
-    pol.setdefault("metadata", {}).pop("namespace", None)
-    pol["metadata"]["name"] = f"{PKG}-allow-metrics-traffic"
-    pol["spec"]["podSelector"]["matchLabels"] = {
-        "control-plane": "controller-manager",
-        "app.kubernetes.io/name": "operator",
-    }
-    (out / "manifests" / f"{PKG}-networkpolicy.json").write_text(json.dumps(pol, indent=2) + "\n")
+    # Bundle both metrics and webhook NetworkPolicies with namespace stripped
+    # (OLM places them in the CSV's target namespace) and podSelector aligned
+    # with the CSV Deployment. Without allow-webhook-traffic, bundling
+    # allow-metrics-traffic switches the pod to default-deny ingress and blocks
+    # port 9443 on ROSA HCP / OVN-Kubernetes.
+    for pol_path, suffix in (
+        (netpol_metrics_path, "allow-metrics-traffic"),
+        (netpol_webhook_path, "allow-webhook-traffic"),
+    ):
+        pols = [d for d in yq_json_docs(pol_path) if d and d.get("kind") == "NetworkPolicy"]
+        if len(pols) != 1:
+            sys.exit(f"expected 1 NetworkPolicy in {pol_path}, found {len(pols)}")
+        pol = pols[0]
+        pol.setdefault("metadata", {}).pop("namespace", None)
+        pol["metadata"]["name"] = f"{PKG}-{suffix}"
+        pol["spec"]["podSelector"]["matchLabels"] = {
+            "control-plane": "controller-manager",
+            "app.kubernetes.io/name": "operator",
+        }
+        (out / "manifests" / f"{PKG}-{suffix}-networkpolicy.json").write_text(
+            json.dumps(pol, indent=2) + "\n"
+        )
 
     csv_name = f"{PKG}.v{version}"
 
